@@ -146,3 +146,7 @@ textarea{width:100%;border:1px solid var(--line);border-radius:10px;padding:10px
   .lthumb{width:96px}.lmeta small{display:none}
   .grp .seg{grid-template-columns:54px minmax(0,1fr)}
 }
+
+.diag{font-size:13px;color:var(--mute);padding:0 16px;background:var(--paper);border-bottom:1px solid var(--line)}
+.diag:empty{display:none}
+.diag:not(:empty){padding:4px 16px}

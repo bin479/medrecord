@@ -423,14 +423,59 @@ async function startRec() {
   try { rec.wake = await navigator.wakeLock?.request('screen'); } catch {}
   await DB.putSession(cur);
   renderSessions();
+  diag.tried = new Set(); diag.results = 0; diag.errs = {}; diag.ev = ''; diag.warned = false; diag.heard = 0; diag.lastAct = performance.now();
+  diag.mode = LS.get('srMode', 'plain');
+  showDiag();
   startSR();
+  setTimeout(srWatchdog, 2000);
   tick();
 }
 
+// 받아쓰기 방식: plain = 브라우저가 마이크를 따로 엶, track = 녹음 중인 마이크를 넘김
+// 기기마다 되는 방식이 달라서, 소리는 들어오는데 10초간 아무 반응이 없으면 다른 방식으로 바꿔 본다.
+const SR_MODES = ['plain', 'track'];
+const diag = { mode: LS.get('srMode', 'plain'), ev: '', results: 0, errs: {}, tried: new Set(), heard: 0, lastAct: 0, starts: 0 };
+function showDiag() {
+  const errs = Object.entries(diag.errs).map(([k, v]) => `${k}×${v}`).join(' ');
+  $('diag').textContent = rec.on ? `받아쓰기: ${diag.ev || '준비'} · 결과 ${diag.results}${errs ? ' · 오류 ' + errs : ''} · 방식 ${diag.mode === 'plain' ? 'A' : 'B'}` : '';
+}
+function srWatchdog() {
+  if (!rec.on || rec.srDead) return;
+  const t = performance.now();
+  // 최근 10초 동안 마이크엔 소리가 있었는데 인식 쪽은 말 감지·결과가 하나도 없음
+  if (diag.heard > 0 && t - diag.lastAct > 10000 && t - diag.heard < 3000) {
+    diag.tried.add(diag.mode);
+    const next = SR_MODES.find((m) => !diag.tried.has(m));
+    if (next) {
+      diag.mode = next;
+      diag.lastAct = t;
+      status('받아쓰기가 반응이 없어 다른 방식으로 다시 연결합니다…', false);
+      restartSR();
+    } else if (!diag.warned) {
+      diag.warned = true;
+      status(srHelp(), true, 0);
+    }
+  }
+  setTimeout(srWatchdog, 2000);
+}
+function srHelp() {
+  const ua = navigator.userAgent;
+  if (/iPad|iPhone|Macintosh/.test(ua) && 'ontouchend' in document) return '받아쓰기가 응답하지 않아요 (녹음은 계속됨). 아이패드: 설정 → 일반 → 키보드 → “받아쓰기 활성화”를 켜고, Siri 언어가 한국어인지 확인한 뒤 사파리로 다시 열어주세요.';
+  if (/SamsungBrowser/.test(ua)) return '삼성 인터넷은 받아쓰기가 잘 안 돼요. 같은 주소를 크롬으로 열어주세요. (녹음은 계속됨)';
+  if (/Android/.test(ua)) return '받아쓰기가 응답하지 않아요 (녹음은 계속됨). 크롬을 최신으로 업데이트하고, 설정 → Google → 음성(또는 “Google 음성 인식”)에서 한국어가 켜져 있는지 확인해 주세요.';
+  return '받아쓰기가 응답하지 않아요 (녹음은 계속됨). 크롬 최신 버전으로 열어주세요.';
+}
+function restartSR() {
+  rec.gen++;
+  try { rec.sr && rec.sr.abort(); } catch {}
+  setTimeout(() => rec.on && startSR(), 300);
+}
+
 function startSR() {
-  if (!SR) { status('이 브라우저는 실시간 받아쓰기를 지원하지 않아요. 녹음만 진행합니다. (크롬/사파리 권장)', true, 0); return; }
+  if (!SR) { status('이 브라우저는 실시간 받아쓰기를 지원하지 않아요. 녹음만 진행합니다. 안드로이드는 크롬, 아이패드는 사파리로 열어주세요.', true, 0); return; }
   const sr = new SR();
   const gen = ++rec.gen;
+  diag.starts++;
   sr.lang = 'ko-KR';
   sr.continuous = true;
   sr.interimResults = true;
@@ -442,6 +487,11 @@ function startSR() {
       sr.phrases = list.map((t) => new window.SpeechRecognitionPhrase(t, 5.0));
     } catch (e) { status('용어 가중치를 쓸 수 없어 일반 모드로 받아씁니다.', false); }
   }
+  const ev = (name, active) => () => { if (gen !== rec.gen) return; diag.ev = name; if (active) diag.lastAct = performance.now(); showDiag(); };
+  sr.onstart = ev('연결됨');
+  sr.onaudiostart = ev('마이크 받는 중');
+  sr.onsoundstart = ev('소리 감지');
+  sr.onspeechstart = ev('말 감지', true);
   sr.onresult = (e) => {
     if (gen !== rec.gen) return;
     let interim = '';
@@ -457,30 +507,46 @@ function startSR() {
     }
     $('interim').textContent = F.applyDict(interim.trim(), dict);
     rec.srFails = 0;
+    diag.results++; diag.ev = '받아쓰는 중'; diag.lastAct = performance.now();
+    if (LS.get('srMode', 'plain') !== diag.mode) LS.set('srMode', diag.mode); // 되는 방식 기억
+    if (diag.warned) { diag.warned = false; status(''); }
+    showDiag();
   };
   sr.onerror = (e) => {
+    if (gen !== rec.gen) return;
+    diag.errs[e.error] = (diag.errs[e.error] || 0) + 1;
+    showDiag();
     if (e.error === 'no-speech' || e.error === 'aborted') return;
-    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { status('받아쓰기 권한이 거부됐어요. 녹음은 계속됩니다.', true, 0); rec.srDead = true; return; }
-    if (e.error === 'audio-capture') { status('마이크를 녹음과 받아쓰기가 동시에 쓰지 못하고 있어요. 녹음은 계속됩니다.', true, 0); }
-    if (e.error === 'network') status('받아쓰기 서버 연결이 끊겼어요. 다시 연결 중… (녹음은 계속됨)', true);
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      status('받아쓰기 권한이 막혀 있어요 (녹음은 계속됨). ' + srHelp().replace(/^받아쓰기가 응답하지 않아요 \(녹음은 계속됨\)\. /, ''), true, 0);
+      rec.srDead = true; return;
+    }
+    if (e.error === 'audio-capture') {
+      // 마이크를 같이 못 쓰는 기기 → 다른 방식으로
+      diag.tried.add(diag.mode);
+      const next = SR_MODES.find((m) => !diag.tried.has(m));
+      if (next) { diag.mode = next; restartSR(); return; }
+      status('이 기기는 녹음과 받아쓰기를 동시에 못 하고 있어요. 녹음은 계속됩니다.', true, 0);
+    }
+    if (e.error === 'network') status('받아쓰기 서버에 연결이 안 돼요. 인터넷 연결을 확인해 주세요. (녹음은 계속됨)', true);
     if (e.error === 'language-not-supported') status('이 기기에서 한국어 기기 내 인식을 쓸 수 없어요. “기기 내 인식” 옵션을 꺼 주세요.', true, 0);
   };
   sr.onend = () => {
     if (gen !== rec.gen) return;
     $('interim').textContent = '';
+    diag.ev = '다시 연결 중'; showDiag();
     if (rec.on && !rec.srDead) {
       rec.srFails++;
       setTimeout(() => rec.on && gen === rec.gen && startSR(), rec.srFails > 5 ? 2000 : 150);
     }
   };
   rec.sr = sr;
+  const track = rec.stream && rec.stream.getAudioTracks()[0];
   try {
-    const track = rec.stream && rec.stream.getAudioTracks()[0];
-    // 최신 크롬은 녹음 중인 마이크 트랙을 그대로 받아쓰기에 넘길 수 있다 (마이크 충돌 방지)
-    // 지원하지 않는 브라우저는 인자를 무시하고 기본 마이크를 쓴다
-    if (track) sr.start(track); else sr.start();
+    if (diag.mode === 'track' && track) sr.start(track); else sr.start();
   } catch (e) {
-    try { sr.start(); } catch {}
+    diag.errs[e.name || 'start'] = (diag.errs[e.name || 'start'] || 0) + 1; showDiag();
+    if (diag.mode === 'track') { diag.tried.add('track'); diag.mode = 'plain'; try { sr.start(); } catch {} }
   }
 }
 
@@ -517,6 +583,7 @@ async function finishRec() {
   try { rec.wake && rec.wake.release(); } catch {}
   rec.wake = null; rec.pend = {}; rec.srDead = false;
   setRecUI(false);
+  showDiag();
   tracker = null;
   if (deckIdx && deck && cur.deckId === deck.id) { alignAll(); render(); }
   updateLiveForPlayback(0);
@@ -555,6 +622,7 @@ function meter() {
       let peak = 0;
       for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
       $('meterFill').style.width = Math.min(100, (peak / 64) * 100) + '%';
+      if (peak > 10) diag.heard = performance.now();
       rec.raf = requestAnimationFrame(loop);
     };
     loop();
