@@ -393,33 +393,40 @@ function pickMime() {
 async function startRec() {
   if (!window.MediaRecorder || !navigator.mediaDevices) { status('이 브라우저는 녹음을 지원하지 않아요. 크롬(안드로이드) 또는 사파리(아이패드)로 열어주세요.', true, 0); return; }
   if (!window.isSecureContext) { status('https 주소로 열어야 마이크를 쓸 수 있어요.', true, 0); return; }
-  try {
-    rec.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
-  } catch (e) {
-    status('마이크 권한이 필요해요. 브라우저 설정에서 마이크를 허용해 주세요.', true, 0); return;
+  const srOnly = $('srOnly').checked;
+  rec.stream = null;
+  if (!srOnly) {
+    try {
+      rec.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    } catch (e) {
+      status('마이크 권한이 필요해요. 브라우저 설정에서 마이크를 허용해 주세요.', true, 0); return;
+    }
   }
   if (cur && cur.segments.length) newSession(); // 이미 내용 있는 세션이면 새로
   if (!cur) newSession();
   cur.title = $('title').value.trim() || cur.title;
-  const mime = pickMime();
-  rec.mr = new MediaRecorder(rec.stream, mime ? { mimeType: mime, audioBitsPerSecond: 48000 } : undefined);
-  cur.mime = rec.mr.mimeType || mime || 'audio/webm';
-  rec.chunkI = 0; rec.chunks = [];
-  rec.mr.ondataavailable = (e) => {
-    if (!e.data || !e.data.size) return;
-    rec.chunks.push(e.data);
-    DB.putChunk(cur.id, rec.chunkI++, e.data).catch(() => {});
-  };
-  rec.mr.onstop = finishRec;
+  rec.chunkI = 0; rec.chunks = []; rec.mr = null;
+  if (rec.stream) {
+    const mime = pickMime();
+    rec.mr = new MediaRecorder(rec.stream, mime ? { mimeType: mime, audioBitsPerSecond: 48000 } : undefined);
+    cur.mime = rec.mr.mimeType || mime || 'audio/webm';
+    rec.mr.ondataavailable = (e) => {
+      if (!e.data || !e.data.size) return;
+      rec.chunks.push(e.data);
+      DB.putChunk(cur.id, rec.chunkI++, e.data).catch(() => {});
+    };
+    rec.mr.onstop = finishRec;
+  } else cur.mime = '';
   rec.t0 = performance.now();
   cur.deckId = deck ? deck.id : null;
   cur.anchors = [];
   tracker = deckIdx ? MS.liveTracker(deckIdx, 0) : null;
   showLive(tracker ? 0 : null);
-  rec.mr.start(5000);
+  if (rec.mr) rec.mr.start(5000);
   rec.on = true;
   setRecUI(true);
-  meter();
+  if (rec.stream) meter();
+  if (srOnly) status('받아쓰기 우선 모드: 음성은 저장되지 않아요 (문장 눌러 재생 불가).', false);
   try { rec.wake = await navigator.wakeLock?.request('screen'); } catch {}
   await DB.putSession(cur);
   renderSessions();
@@ -433,8 +440,8 @@ async function startRec() {
 
 // 받아쓰기 방식: plain = 브라우저 기본(구글/애플 서버), local = 기기 안에서 인식(인터넷 불필요, 최신 크롬),
 // track = 녹음 중인 마이크를 넘김. 기기마다 되는 방식이 달라 오류를 보고 자동으로 바꾼다.
-const SR_MODES = ['plain', 'local', 'track'];
-const MODE_NAME = { plain: '기본', local: '기기 내', track: '마이크 공유' };
+const SR_MODES = ['plain', 'local', 'track', 'localtrack'];
+const MODE_NAME = { plain: '기본', local: '기기 내', track: '마이크 공유', localtrack: '기기 내+마이크 공유' };
 const diag = { mode: LS.get('srMode', 'plain'), ev: '', results: 0, errs: {}, tried: new Set(), heard: 0, lastAct: 0, starts: 0, lastErr: '' };
 if (!MODE_NAME[diag.mode]) diag.mode = 'plain';
 function browserName() {
@@ -470,7 +477,7 @@ function switchMode(next, why) {
   restartSR();
 }
 const localPossible = () => !!(SR && (SR.available || SR.availableOnDevice));
-function nextMode() { return SR_MODES.find((m) => !diag.tried.has(m) && m !== diag.mode && (m !== 'local' || localPossible())); }
+function nextMode() { return SR_MODES.find((m) => !diag.tried.has(m) && m !== diag.mode && (!m.startsWith('local') || localPossible()) && (!m.endsWith('track') || rec.stream)); }
 async function localStatus() {
   try {
     if (SR.available) return await SR.available({ langs: ['ko-KR'], processLocally: true });
@@ -489,7 +496,7 @@ async function installLocal() {
 async function onNetworkFail() {
   if (diag.netHandled) return;
   diag.netHandled = true;
-  if (diag.mode !== 'local' && localPossible() && !diag.tried.has('local')) {
+  if (!diag.mode.startsWith('local') && localPossible() && !diag.tried.has('local')) {
     const st = await localStatus();
     if (st === 'available') return switchMode('local', '인터넷 인식이 안 돼서 기기 안에서 인식하는 방식으로 바꿉니다…');
     if (st === 'downloadable' || st === 'downloading') {
@@ -501,12 +508,12 @@ async function onNetworkFail() {
       });
     }
   }
-  status(netHelp(), true, 0);
+  statusAction(netHelp(), '원인 확인 테스트', () => { stopRec(); setTimeout(srTest, 600); });
 }
 function netHelp() {
   const b = browserName();
   if (!['크롬', '사파리', '크롬(iOS)'].includes(b)) return `지금 브라우저(${b})는 음성 인식 서버를 쓸 수 없어요. 같은 주소를 크롬(안드로이드) 또는 사파리(아이패드)로 열어주세요. (녹음은 계속됨)`;
-  return '음성 인식 서버(구글)에 연결이 안 돼요 (녹음은 계속됨). 와이파이가 막는 경우가 많아요(학교·병원 와이파이). 모바일 데이터나 다른 와이파이로 바꿔 보거나, VPN·광고 차단 앱을 꺼 보세요.';
+  return '받아쓰기 연결이 안 돼요 (녹음은 계속됨). “원인 확인 테스트”로 마이크 충돌인지 인터넷/구글 앱 문제인지 확인할 수 있어요.';
 }
 function srWatchdog() {
   if (!rec.on || rec.srDead) return;
@@ -525,6 +532,53 @@ function srHelp() {
   if (browserName() !== '크롬') return netHelp();
   return '받아쓰기가 응답하지 않아요 (녹음은 계속됨). 크롬을 최신으로 업데이트하고, 설정 → Google → 음성에서 한국어가 켜져 있는지 확인해 주세요.';
 }
+function androidHelp() {
+  return `<ol class="help"><li>와이파이를 끄고 <b>모바일 데이터나 휴대폰 핫스팟</b>으로 다시 테스트 (학교·병원 와이파이가 막는 경우가 많아요)</li>
+<li>Play 스토어에서 <b>Google</b> 앱과 <b>Speech Recognition & Synthesis(음성 인식 및 합성)</b> 업데이트</li>
+<li>설정 → 애플리케이션 → <b>Google</b> → 권한 → <b>마이크 허용</b> (Google 앱이 ‘사용 안 함’이면 ‘사용’으로)</li>
+<li>설정 → 애플리케이션 → Google → 배터리 → <b>제한 없음</b>, 데이터 절약 모드 끄기</li></ol>`;
+}
+function srTest() {
+  if (rec.on) { status('녹음을 멈춘 뒤 테스트할 수 있어요.'); return; }
+  if (!SR) { status(`지금 브라우저(${browserName()})는 받아쓰기를 지원하지 않아요.`, true, 0); return; }
+  const out = { text: '', errs: [], events: [] };
+  modal('받아쓰기 테스트', `<p>녹음 없이 받아쓰기만 켜서 확인해요. <b>“지주막하출혈 의심 환자입니다”</b>라고 말해 보세요. (12초)</p><p class="testlive" id="tLive">듣는 중…</p><p id="tEv" class="testev"></p><div id="tRes"></div>`, []);
+  const sr = new SR();
+  sr.lang = 'ko-KR'; sr.continuous = true; sr.interimResults = true;
+  const evs = () => { const el = $('tEv'); if (el) el.textContent = out.events.join(' → ') + (out.errs.length ? ' · 오류 ' + out.errs.join(', ') : ''); };
+  ['start', 'audiostart', 'soundstart', 'speechstart'].forEach((n) => { sr['on' + n] = () => { out.events.push({ start: '연결', audiostart: '마이크', soundstart: '소리', speechstart: '말' }[n]); evs(); }; });
+  sr.onresult = (e) => {
+    let t = '';
+    for (let i = 0; i < e.results.length; i++) t += e.results[i][0].transcript;
+    out.text = t; const el = $('tLive'); if (el) el.textContent = t;
+  };
+  sr.onerror = (e) => { out.errs.push(e.error); evs(); };
+  let done = false;
+  const finish = () => {
+    if (done) return; done = true;
+    try { sr.stop(); } catch {}
+    const res = $('tRes'); if (!res) return;
+    if (out.text) {
+      res.innerHTML = `<p class="ok">✓ 받아쓰기 자체는 정상이에요.</p><p>그런데 녹음할 때만 안 되면, <b>녹음과 받아쓰기가 마이크를 동시에 쓰지 못하는 것</b>이 원인이에요. 오른쪽 자료 아래 <b>“받아쓰기 우선”</b>을 켜면 받아쓰기는 되지만 음성 파일은 저장되지 않아요(문장 눌러 재생 불가). 녹음 버튼을 누르면 다른 연결 방식도 자동으로 시도합니다.</p>`;
+      const b = document.createElement('button'); b.className = 'primary'; b.textContent = '받아쓰기 우선 켜기';
+      b.onclick = () => { $('srOnly').checked = true; LS.set('srOnly', true); $('modal').hidden = true; status('받아쓰기 우선 모드를 켰어요. 녹음 버튼을 눌러보세요.'); };
+      res.appendChild(b);
+    } else if (out.errs.includes('network')) {
+      res.innerHTML = `<p class="bad">✕ 마이크 충돌이 아니라 <b>받아쓰기 서버 연결</b> 문제예요 (network).</p><p>갤럭시탭 크롬은 받아쓰기를 기기의 <b>Google 앱</b>을 통해 해요. 아래를 순서대로 해 보세요:</p>${androidHelp()}`;
+    } else if (out.errs.some((x) => x === 'not-allowed' || x === 'service-not-allowed')) {
+      res.innerHTML = `<p class="bad">✕ 받아쓰기 권한이 막혀 있어요.</p><p>크롬 주소창 왼쪽 아이콘 → 권한 → 마이크 허용을 확인하고, 아래도 확인해 주세요:</p>${androidHelp()}`;
+    } else {
+      res.innerHTML = `<p class="bad">✕ 12초 동안 결과가 없었어요${out.events.includes('말') ? ' (말은 감지됨)' : ''}.</p>${/Android/.test(navigator.userAgent) ? androidHelp() : `<p>${esc(srHelp())}</p>`}`;
+    }
+  };
+  sr.onend = () => { if (!done && !out.text && out.errs.length) finish(); };
+  setTimeout(finish, 12000);
+  try { sr.start(); } catch (e) { out.errs.push(e.name); finish(); }
+}
+$('srTestBtn').addEventListener('click', srTest);
+$('srOnly').checked = LS.get('srOnly', false);
+$('srOnly').addEventListener('change', () => LS.set('srOnly', $('srOnly').checked));
+
 function restartSR() {
   rec.gen++;
   try { rec.sr && rec.sr.abort(); } catch {}
@@ -541,7 +595,7 @@ function startSR() {
   sr.continuous = true;
   sr.interimResults = true;
   sr.maxAlternatives = 1;
-  if (diag.mode === 'local') { try { sr.processLocally = true; } catch {} }
+  if (diag.mode.startsWith('local')) { try { sr.processLocally = true; } catch {} }
   if (!$('boostRow').hidden && $('boost').checked) {
     try {
       sr.processLocally = true;
@@ -597,7 +651,7 @@ function startSR() {
     }
     if (e.error === 'network') onNetworkFail();
     if (e.error === 'language-not-supported') {
-      if (diag.mode === 'local') return switchMode('plain', '이 기기는 한국어 기기 내 인식이 안 돼서 기본 방식으로 바꿉니다.');
+      if (diag.mode.startsWith('local')) { diag.tried.add('local'); diag.tried.add('localtrack'); return switchMode('plain', '이 기기는 한국어 기기 내 인식이 안 돼서 기본 방식으로 바꿉니다.'); }
       status('이 기기에서 한국어 인식을 쓸 수 없어요. “기기 내 인식” 옵션을 꺼 주세요.', true, 0);
     }
   };
@@ -615,10 +669,10 @@ function startSR() {
   rec.sr = sr;
   const track = rec.stream && rec.stream.getAudioTracks()[0];
   try {
-    if (diag.mode === 'track' && track) sr.start(track); else sr.start();
+    if (diag.mode.endsWith('track') && track) sr.start(track); else sr.start();
   } catch (e) {
     diag.errs[e.name || 'start'] = (diag.errs[e.name || 'start'] || 0) + 1; showDiag();
-    if (diag.mode === 'track') { diag.tried.add('track'); diag.mode = 'plain'; try { sr.start(); } catch {} }
+    if (diag.mode.endsWith('track')) { diag.tried.add(diag.mode); diag.mode = 'plain'; try { sr.processLocally = false; sr.start(); } catch {} }
     else if (diag.mode === 'local') { diag.tried.add('local'); diag.mode = 'plain'; try { sr.processLocally = false; sr.start(); } catch {} }
   }
 }
@@ -646,13 +700,15 @@ function stopRec() {
   if (left) addSegment(Math.max(0, now() - 4), now(), left);
   $('interim').textContent = '';
   cur.duration = now();
-  try { rec.mr.state !== 'inactive' && rec.mr.stop(); } catch { finishRec(); }
+  if (!rec.mr) { finishRec(); return; }
+  try { rec.mr.state !== 'inactive' ? rec.mr.stop() : finishRec(); } catch { finishRec(); }
 }
 
 async function finishRec() {
   rec.stream && rec.stream.getTracks().forEach((t) => t.stop());
   cancelAnimationFrame(rec.raf);
-  try { rec.ac && rec.ac.close(); } catch {}
+  try { rec.ac && rec.ac.state !== 'closed' && rec.ac.close(); } catch {}
+  rec.ac = null;
   try { rec.wake && rec.wake.release(); } catch {}
   rec.wake = null; rec.pend = {}; rec.srDead = false;
   setRecUI(false);
@@ -661,9 +717,9 @@ async function finishRec() {
   if (deckIdx && deck && cur.deckId === deck.id) { alignAll(); render(); }
   updateLiveForPlayback(0);
   await DB.putSession(cur);
-  setAudio(new Blob(rec.chunks, { type: cur.mime }));
+  setAudio(rec.chunks.length ? new Blob(rec.chunks, { type: cur.mime }) : null);
   renderSessions();
-  status(`저장됨 · ${fmt(cur.duration)} · 문장 ${cur.segments.length}개. 문장을 누르면 그 지점부터 재생됩니다.` + (cur.deckId ? ' 위의 “슬라이드별”을 켜면 슬라이드마다 정리돼요.' : ''));
+  status(`저장됨 · ${fmt(cur.duration)} · 문장 ${cur.segments.length}개. ` + (rec.chunks.length ? '문장을 누르면 그 지점부터 재생됩니다.' : '(받아쓰기 우선 모드라 음성은 없어요)') + (cur.deckId ? ' 위의 “슬라이드별”을 켜면 슬라이드마다 정리돼요.' : ''));
 }
 
 function setRecUI(on) {

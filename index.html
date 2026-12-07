@@ -77,6 +77,11 @@
       <div class="lab"><span>자동 교정 사전 <small id="dictCount"></small></span><button class="link" id="clearDict">비우기</button></div>
       <textarea id="dict" rows="5" placeholder="들린 말 => 바꿀 말&#10;잔토크로미아 => xanthochromia"></textarea>
     </div>
+    <div class="field srbox">
+      <div class="lab"><span>받아쓰기 문제 해결</span></div>
+      <button class="ghost" id="srTestBtn">받아쓰기 테스트 (12초)</button>
+      <label class="toggle block"><input type="checkbox" id="srOnly"> 받아쓰기 우선 (음성 저장 안 함 · 마이크 충돌 시)</label>
+    </div>
     <label class="toggle block" id="boostRow" hidden><input type="checkbox" id="boost"> 기기 내 인식 + 용어 가중치 (실험)</label>
 
     <div class="panel-head sess-head"><b>녹음 목록</b><button class="ghost" id="newBtn">새 녹음</button></div>
