@@ -1,0 +1,646 @@
+{
+'use strict';
+const $ = (id) => document.getElementById(id);
+const F = window.MedFuzzy;
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmt = (sec) => {
+  sec = Math.max(0, Math.floor(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  const p = (n) => String(n).padStart(2, '0');
+  return h ? `${h}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
+};
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+
+// ---------------- 저장소 (IndexedDB) ----------------
+const DB = (() => {
+  let dbp;
+  const open = () => dbp || (dbp = new Promise((res, rej) => {
+    const r = indexedDB.open('medrecord', 1);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      d.createObjectStore('sessions', { keyPath: 'id' });
+      d.createObjectStore('chunks', { keyPath: ['sid', 'i'] });
+    };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  }));
+  const tx = async (store, mode, fn) => {
+    const d = await open();
+    return new Promise((res, rej) => {
+      const t = d.transaction(store, mode);
+      const out = fn(t.objectStore(store));
+      t.oncomplete = () => res(out && 'result' in out ? out.result : out);
+      t.onerror = () => rej(t.error);
+    });
+  };
+  return {
+    putSession: (s) => tx('sessions', 'readwrite', (st) => st.put(s)),
+    getSession: (id) => tx('sessions', 'readonly', (st) => st.get(id)),
+    allSessions: () => tx('sessions', 'readonly', (st) => st.getAll()),
+    delSession: async (id) => {
+      await tx('sessions', 'readwrite', (st) => st.delete(id));
+      await tx('chunks', 'readwrite', (st) => st.delete(IDBKeyRange.bound([id, 0], [id, Infinity])));
+    },
+    putChunk: (sid, i, blob) => tx('chunks', 'readwrite', (st) => st.put({ sid, i, blob })),
+    chunks: (sid) => tx('chunks', 'readonly', (st) => st.getAll(IDBKeyRange.bound([sid, 0], [sid, Infinity]))),
+  };
+})();
+
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem('mr.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('mr.' + k, JSON.stringify(v)); } catch {} },
+};
+
+// ---------------- 상태 ----------------
+let cur = null;            // 현재 세션 {id,title,created,duration,segments:[{start,end,text}],mime}
+let terms = [];            // 준비된 용어
+let dict = {};             // 들린 말 → 바꿀 말
+let ignore = new Set(LS.get('ignore', []));
+let audioUrl = null;
+
+const status = (msg, err, ms) => {
+  const el = $('status');
+  el.textContent = msg || '';
+  el.className = 'status' + (msg ? ' show' : '') + (err ? ' err' : '');
+  clearTimeout(status.t);
+  if (msg && ms !== 0) status.t = setTimeout(() => status(''), ms || 5000);
+};
+
+// ---------------- 용어 / 사전 ----------------
+function loadVocab() {
+  $('terms').value = LS.get('terms', '');
+  const d = LS.get('dict', {});
+  $('dict').value = Object.entries(d).map(([a, b]) => `${a} => ${b}`).join('\n');
+  parseVocab();
+}
+function parseVocab() {
+  const list = $('terms').value.split('\n').map((s) => s.trim()).filter(Boolean);
+  terms = F.prepareTerms(list);
+  dict = {};
+  for (const line of $('dict').value.split('\n')) {
+    const m = line.split(/\s*=>\s*/);
+    if (m.length === 2 && m[0].trim() && m[1].trim()) dict[m[0].trim()] = m[1].trim();
+  }
+  $('termCount').textContent = list.length ? `${list.length}개` : '';
+  $('dictCount').textContent = Object.keys(dict).length ? `${Object.keys(dict).length}개` : '';
+}
+function saveVocab() {
+  parseVocab();
+  LS.set('terms', $('terms').value);
+  LS.set('dict', dict);
+}
+function addDict(from, to) {
+  dict[from] = to;
+  $('dict').value = Object.entries(dict).map(([a, b]) => `${a} => ${b}`).join('\n');
+  saveVocab();
+}
+let vocabT;
+$('terms').addEventListener('input', () => { clearTimeout(vocabT); vocabT = setTimeout(() => { saveVocab(); render(); }, 500); });
+$('dict').addEventListener('input', () => { clearTimeout(vocabT); vocabT = setTimeout(() => { saveVocab(); render(); }, 500); });
+$('clearTerms').addEventListener('click', () => ask('용어 목록 비우기', '용어 목록을 모두 지울까요?', '비우기', () => { $('terms').value = ''; saveVocab(); render(); }));
+$('clearDict').addEventListener('click', () => ask('교정 사전 비우기', '자동 교정 사전을 모두 지울까요?', '비우기', () => { $('dict').value = ''; saveVocab(); render(); }));
+
+// PDF / 텍스트 → 용어 추출
+let pdfjsP;
+function loadPdfJs() {
+  return pdfjsP || (pdfjsP = new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'vendor/pdf.min.js';
+    s.onload = () => {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
+      res(window.pdfjsLib);
+    };
+    s.onerror = () => { pdfjsP = null; rej(new Error('PDF 읽기 도구를 불러오지 못했어요')); };
+    document.head.appendChild(s);
+  }));
+}
+async function readFileText(file) {
+  if (/\.txt$/i.test(file.name) || file.type.startsWith('text/')) return file.text();
+  const pdfjs = await loadPdfJs();
+  const doc = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
+  let out = '';
+  for (let p = 1; p <= doc.numPages; p++) {
+    $('pdfInfo').textContent = `${file.name} 읽는 중… ${p}/${doc.numPages}쪽`;
+    const tc = await (await doc.getPage(p)).getTextContent();
+    let line = '', lastY = null;
+    for (const it of tc.items) {
+      const y = it.transform ? it.transform[5] : null;
+      if (lastY != null && y != null && Math.abs(y - lastY) > 2) { out += line + '\n'; line = ''; }
+      line += it.str + (it.hasEOL ? '\n' : ' ');
+      lastY = y;
+    }
+    out += line + '\n';
+  }
+  return out;
+}
+$('pdfIn').addEventListener('change', async (e) => {
+  const files = [...e.target.files];
+  e.target.value = '';
+  if (!files.length) return;
+  const drop = $('drop');
+  drop.classList.add('busy');
+  try {
+    let text = '';
+    for (const f of files) text += (await readFileText(f)) + '\n';
+    const found = F.extractTerms(text, { max: 800 });
+    const have = new Set($('terms').value.split('\n').map((s) => s.trim().toLowerCase()).filter(Boolean));
+    const add = found.filter((t) => !have.has(t.toLowerCase()));
+    $('terms').value = ($('terms').value.trim() ? $('terms').value.trim() + '\n' : '') + add.join('\n');
+    saveVocab(); render();
+    $('pdfInfo').textContent = `${files.map((f) => f.name).join(', ')} → 용어 ${add.length}개 추가`;
+    if (!text.trim()) status('PDF에서 글자를 못 찾았어요. 스캔본(그림) PDF는 글자 추출이 안 됩니다.', true);
+  } catch (err) {
+    $('pdfInfo').textContent = '읽기 실패';
+    status(err.message || String(err), true);
+  } finally { drop.classList.remove('busy'); }
+});
+
+// ---------------- 녹음 + 실시간 받아쓰기 ----------------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const rec = { on: false, t0: 0, stream: null, mr: null, chunkI: 0, chunks: [], sr: null, gen: 0, pend: {}, wake: null, ac: null, raf: 0, srFails: 0 };
+const now = () => (performance.now() - rec.t0) / 1000;
+
+if ('SpeechRecognitionPhrase' in window && SR && 'phrases' in SR.prototype) {
+  $('boostRow').hidden = false;
+  $('boost').checked = LS.get('boost', false);
+  $('boost').addEventListener('change', () => LS.set('boost', $('boost').checked));
+}
+
+function pickMime() {
+  const opts = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/ogg;codecs=opus'];
+  return window.MediaRecorder ? opts.find((m) => MediaRecorder.isTypeSupported(m)) || '' : '';
+}
+
+async function startRec() {
+  if (!window.MediaRecorder || !navigator.mediaDevices) { status('이 브라우저는 녹음을 지원하지 않아요. 크롬(안드로이드) 또는 사파리(아이패드)로 열어주세요.', true, 0); return; }
+  if (!window.isSecureContext) { status('https 주소로 열어야 마이크를 쓸 수 있어요.', true, 0); return; }
+  try {
+    rec.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+  } catch (e) {
+    status('마이크 권한이 필요해요. 브라우저 설정에서 마이크를 허용해 주세요.', true, 0); return;
+  }
+  if (cur && cur.segments.length) newSession(); // 이미 내용 있는 세션이면 새로
+  if (!cur) newSession();
+  cur.title = $('title').value.trim() || cur.title;
+  const mime = pickMime();
+  rec.mr = new MediaRecorder(rec.stream, mime ? { mimeType: mime, audioBitsPerSecond: 48000 } : undefined);
+  cur.mime = rec.mr.mimeType || mime || 'audio/webm';
+  rec.chunkI = 0; rec.chunks = [];
+  rec.mr.ondataavailable = (e) => {
+    if (!e.data || !e.data.size) return;
+    rec.chunks.push(e.data);
+    DB.putChunk(cur.id, rec.chunkI++, e.data).catch(() => {});
+  };
+  rec.mr.onstop = finishRec;
+  rec.t0 = performance.now();
+  rec.mr.start(5000);
+  rec.on = true;
+  setRecUI(true);
+  meter();
+  try { rec.wake = await navigator.wakeLock?.request('screen'); } catch {}
+  await DB.putSession(cur);
+  renderSessions();
+  startSR();
+  tick();
+}
+
+function startSR() {
+  if (!SR) { status('이 브라우저는 실시간 받아쓰기를 지원하지 않아요. 녹음만 진행합니다. (크롬/사파리 권장)', true, 0); return; }
+  const sr = new SR();
+  const gen = ++rec.gen;
+  sr.lang = 'ko-KR';
+  sr.continuous = true;
+  sr.interimResults = true;
+  sr.maxAlternatives = 1;
+  if (!$('boostRow').hidden && $('boost').checked) {
+    try {
+      sr.processLocally = true;
+      const list = $('terms').value.split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 300);
+      sr.phrases = list.map((t) => new window.SpeechRecognitionPhrase(t, 5.0));
+    } catch (e) { status('용어 가중치를 쓸 수 없어 일반 모드로 받아씁니다.', false); }
+  }
+  sr.onresult = (e) => {
+    if (gen !== rec.gen) return;
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      const key = gen + ':' + i;
+      if (!rec.pend[key]) rec.pend[key] = { start: Math.max(0, now() - 1.5) };
+      const txt = r[0].transcript.trim();
+      if (r.isFinal) {
+        if (txt) addSegment(rec.pend[key].start, now(), txt);
+        delete rec.pend[key];
+      } else interim += txt + ' ';
+    }
+    $('interim').textContent = F.applyDict(interim.trim(), dict);
+    rec.srFails = 0;
+  };
+  sr.onerror = (e) => {
+    if (e.error === 'no-speech' || e.error === 'aborted') return;
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { status('받아쓰기 권한이 거부됐어요. 녹음은 계속됩니다.', true, 0); rec.srDead = true; return; }
+    if (e.error === 'audio-capture') { status('마이크를 녹음과 받아쓰기가 동시에 쓰지 못하고 있어요. 녹음은 계속됩니다.', true, 0); }
+    if (e.error === 'network') status('받아쓰기 서버 연결이 끊겼어요. 다시 연결 중… (녹음은 계속됨)', true);
+    if (e.error === 'language-not-supported') status('이 기기에서 한국어 기기 내 인식을 쓸 수 없어요. “기기 내 인식” 옵션을 꺼 주세요.', true, 0);
+  };
+  sr.onend = () => {
+    if (gen !== rec.gen) return;
+    $('interim').textContent = '';
+    if (rec.on && !rec.srDead) {
+      rec.srFails++;
+      setTimeout(() => rec.on && gen === rec.gen && startSR(), rec.srFails > 5 ? 2000 : 150);
+    }
+  };
+  rec.sr = sr;
+  try {
+    const track = rec.stream && rec.stream.getAudioTracks()[0];
+    // 최신 크롬은 녹음 중인 마이크 트랙을 그대로 받아쓰기에 넘길 수 있다 (마이크 충돌 방지)
+    // 지원하지 않는 브라우저는 인자를 무시하고 기본 마이크를 쓴다
+    if (track) sr.start(track); else sr.start();
+  } catch (e) {
+    try { sr.start(); } catch {}
+  }
+}
+
+function addSegment(start, end, raw) {
+  const text = F.applyDict(raw, dict);
+  cur.segments.push({ start, end, text });
+  appendSegEl(cur.segments.length - 1);
+  saveSoon();
+}
+
+function stopRec() {
+  if (!rec.on) return;
+  rec.on = false;
+  rec.gen++;
+  try { rec.sr && rec.sr.stop(); } catch {}
+  // 아직 끝나지 않은 문장은 그대로 붙여둔다
+  const left = $('interim').textContent.trim();
+  if (left) addSegment(Math.max(0, now() - 4), now(), left);
+  $('interim').textContent = '';
+  cur.duration = now();
+  try { rec.mr.state !== 'inactive' && rec.mr.stop(); } catch { finishRec(); }
+}
+
+async function finishRec() {
+  rec.stream && rec.stream.getTracks().forEach((t) => t.stop());
+  cancelAnimationFrame(rec.raf);
+  try { rec.ac && rec.ac.close(); } catch {}
+  try { rec.wake && rec.wake.release(); } catch {}
+  rec.wake = null; rec.pend = {}; rec.srDead = false;
+  setRecUI(false);
+  await DB.putSession(cur);
+  setAudio(new Blob(rec.chunks, { type: cur.mime }));
+  renderSessions();
+  status(`저장됨 · ${fmt(cur.duration)} · 문장 ${cur.segments.length}개. 문장을 누르면 그 지점부터 재생됩니다.`);
+}
+
+function setRecUI(on) {
+  $('recBtn').classList.toggle('on', on);
+  $('recLabel').textContent = on ? '정지' : '녹음';
+  $('recBtn').setAttribute('aria-label', on ? '녹음 정지' : '녹음 시작');
+  $('title').disabled = false;
+  if (!on) { $('meterFill').style.width = '0'; }
+  if (on) $('player').hidden = true;
+}
+
+function tick() {
+  if (!rec.on) return;
+  $('clock').textContent = fmt(now());
+  setTimeout(tick, 500);
+}
+
+function meter() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    rec.ac = new AC();
+    const src = rec.ac.createMediaStreamSource(rec.stream);
+    const an = rec.ac.createAnalyser();
+    an.fftSize = 512;
+    src.connect(an);
+    const buf = new Uint8Array(an.fftSize);
+    const loop = () => {
+      an.getByteTimeDomainData(buf);
+      let peak = 0;
+      for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+      $('meterFill').style.width = Math.min(100, (peak / 64) * 100) + '%';
+      rec.raf = requestAnimationFrame(loop);
+    };
+    loop();
+  } catch {}
+}
+
+$('recBtn').addEventListener('click', () => (rec.on ? stopRec() : startRec()));
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && rec.on) saveNow();
+  if (!document.hidden && rec.on) {
+    status('화면을 벗어나면 받아쓰기가 멈출 수 있어요. 녹음 중엔 이 화면을 켜두세요.');
+    if (!rec.wake) navigator.wakeLock?.request('screen').then((w) => (rec.wake = w)).catch(() => {});
+  }
+});
+window.addEventListener('pagehide', () => saveNow());
+window.addEventListener('beforeunload', (e) => { if (rec.on) { saveNow(); e.preventDefault(); e.returnValue = ''; } });
+
+// ---------------- 세션 ----------------
+let saveT;
+const saveSoon = () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 1500); };
+const saveNow = () => { if (cur) { cur.title = $('title').value.trim() || cur.title; DB.putSession(cur).catch(() => {}); } };
+
+function newSession() {
+  const d = new Date();
+  cur = { id: uid(), created: d.getTime(), title: $('title').value.trim() || `녹음 ${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`, duration: 0, segments: [], mime: '' };
+  $('title').value = '';
+  $('title').placeholder = cur.title;
+  setAudio(null);
+  $('clock').textContent = '00:00';
+  render();
+}
+
+async function openSession(id) {
+  if (rec.on) { status('녹음 중에는 다른 녹음을 열 수 없어요.', true); return; }
+  const s = await DB.getSession(id);
+  if (!s) return;
+  cur = s;
+  $('title').value = s.title;
+  $('clock').textContent = fmt(s.duration || 0);
+  render();
+  const ch = await DB.chunks(id);
+  setAudio(ch.length ? new Blob(ch.sort((a, b) => a.i - b.i).map((c) => c.blob), { type: s.mime || 'audio/webm' }) : null);
+  renderSessions();
+  closePanel();
+}
+
+async function renderSessions() {
+  const all = (await DB.allSessions()).sort((a, b) => b.created - a.created);
+  $('sessions').innerHTML = all.length ? all.map((s) => {
+    const d = new Date(s.created);
+    return `<li class="${cur && cur.id === s.id ? 'cur' : ''}"><button class="open" data-id="${esc(s.id)}">${esc(s.title)}<small>${d.getFullYear()}.${d.getMonth() + 1}.${d.getDate()} · ${fmt(s.duration || 0)} · 문장 ${s.segments.length}</small></button><button class="del" data-del="${esc(s.id)}" aria-label="삭제">삭제</button></li>`;
+  }).join('') : '<li class="none">아직 녹음이 없어요.</li>';
+}
+$('sessions').addEventListener('click', (e) => {
+  const o = e.target.closest('[data-id]'), d = e.target.closest('[data-del]');
+  if (o) openSession(o.dataset.id);
+  if (d) {
+    const id = d.dataset.del;
+    if (rec.on && cur && cur.id === id) return;
+    ask('녹음 삭제', '이 녹음과 받아쓴 내용을 지울까요? 되돌릴 수 없어요.', '삭제', async () => {
+      await DB.delSession(id);
+      if (cur && cur.id === id) newSession();
+      renderSessions();
+    }, true);
+  }
+});
+$('newBtn').addEventListener('click', () => { if (!rec.on) { newSession(); renderSessions(); closePanel(); } });
+$('title').addEventListener('input', () => { if (cur && cur.segments.length) { saveSoon(); clearTimeout(renderSessions.t); renderSessions.t = setTimeout(renderSessions, 1600); } });
+
+// ---------------- 화면 그리기 ----------------
+const sugCache = new Map();
+function sugFor(text) {
+  if (!$('showSug').checked || !terms.length) return [];
+  const k = text;
+  if (sugCache.has(k)) return sugCache.get(k);
+  const r = F.suggest(text, terms).filter((s) => !ignore.has(s.from));
+  if (sugCache.size > 3000) sugCache.clear();
+  sugCache.set(k, r);
+  return r;
+}
+function segHTML(i) {
+  const s = cur.segments[i];
+  const sug = sugFor(s.text);
+  let html = '', p = 0;
+  sug.forEach((g, k) => {
+    html += esc(s.text.slice(p, g.start)) + `<mark class="sug" data-k="${k}">${esc(s.text.slice(g.start, g.end))}</mark>`;
+    p = g.end;
+  });
+  html += esc(s.text.slice(p));
+  const edit = $('editMode').checked;
+  return `<div class="seg" data-i="${i}"><button class="ts" tabindex="-1">${fmt(s.start)}</button><p class="tx"${edit ? ' contenteditable="true"' : ''}>${html}</p></div>`;
+}
+function render() {
+  sugCache.clear();
+  const t = $('transcript');
+  if (!cur || !cur.segments.length) {
+    t.innerHTML = '';
+    t.appendChild(emptyEl);
+    return;
+  }
+  t.innerHTML = cur.segments.map((_, i) => segHTML(i)).join('');
+}
+const emptyEl = $('empty');
+function appendSegEl(i) {
+  const t = $('transcript');
+  if (emptyEl.parentNode) emptyEl.remove();
+  const atBottom = t.scrollHeight - t.scrollTop - t.clientHeight < 120;
+  t.insertAdjacentHTML('beforeend', segHTML(i));
+  if (atBottom || $('follow').checked) t.scrollTop = t.scrollHeight;
+}
+function rerenderSeg(i) {
+  const el = document.querySelector(`.seg[data-i="${i}"]`);
+  if (el) el.outerHTML = segHTML(i);
+}
+
+['showSug', 'editMode'].forEach((id) => $(id).addEventListener('change', render));
+
+// 문장 누르기 → 재생, 밑줄 누르기 → 교정
+$('transcript').addEventListener('click', (e) => {
+  const seg = e.target.closest('.seg');
+  if (!seg) return;
+  const i = +seg.dataset.i;
+  const m = e.target.closest('mark.sug');
+  if (m && !$('editMode').checked) { openPop(m, i, +m.dataset.k); return; }
+  if ($('editMode').checked && !e.target.closest('.ts')) return;
+  playFrom(cur.segments[i].start);
+});
+$('transcript').addEventListener('focusout', (e) => {
+  const tx = e.target.closest('.tx[contenteditable]');
+  if (!tx) return;
+  const i = +tx.closest('.seg').dataset.i;
+  const v = tx.textContent.replace(/\s+/g, ' ').trim();
+  if (v !== cur.segments[i].text) { cur.segments[i].text = v; saveNow(); }
+});
+
+// ---------------- 교정 팝업 ----------------
+let popCtx = null;
+function openPop(mark, i, k) {
+  const g = sugFor(cur.segments[i].text)[k];
+  if (!g) return;
+  popCtx = { i, g };
+  const pop = $('pop');
+  pop.innerHTML = `<p class="from">“${esc(g.from)}” →</p>` +
+    g.cands.map((c, j) => `<button class="c" data-j="${j}">${esc(c.term)} <small>${Math.round(c.score * 100)}%</small></button>`).join('') +
+    `<div class="row"><input type="text" id="popCustom" placeholder="직접 입력" autocomplete="off"><button class="ghost" id="popOk">바꾸기</button></div>` +
+    `<label><input type="checkbox" id="popRemember" checked> 다음부터 자동으로 바꾸기</label>` +
+    `<div class="row"><button class="ghost" id="popIgnore">그대로 두기</button><button class="ghost" id="popPlay">이 부분 듣기</button></div>`;
+  pop.hidden = false;
+  const r = mark.getBoundingClientRect();
+  const w = pop.offsetWidth, h = pop.offsetHeight;
+  let x = Math.min(window.innerWidth - w - 8, Math.max(8, r.left));
+  let y = r.bottom + 6;
+  if (y + h > window.innerHeight - 8) y = Math.max(8, r.top - h - 6);
+  pop.style.left = x + 'px'; pop.style.top = y + 'px';
+  pop.querySelector('button.c')?.focus();
+}
+function closePop() { $('pop').hidden = true; popCtx = null; }
+function applyFix(to) {
+  if (!popCtx || !to) return;
+  const { i, g } = popCtx;
+  const remember = $('popRemember').checked;
+  const s = cur.segments[i];
+  s.text = s.text.slice(0, g.start) + to + s.text.slice(g.end);
+  if (remember && g.from !== to) {
+    addDict(g.from, to);
+    // 이 녹음의 다른 문장에도 바로 적용
+    cur.segments.forEach((x) => { x.text = x.text.split(g.from).join(to); });
+    render();
+  } else rerenderSeg(i);
+  saveNow();
+  closePop();
+}
+$('pop').addEventListener('click', (e) => {
+  const c = e.target.closest('button.c');
+  if (c) return applyFix(popCtx.g.cands[+c.dataset.j].term);
+  if (e.target.id === 'popOk') return applyFix($('popCustom').value.trim());
+  if (e.target.id === 'popIgnore') {
+    ignore.add(popCtx.g.from); LS.set('ignore', [...ignore].slice(-2000));
+    const i = popCtx.i; closePop(); sugCache.clear(); rerenderSeg(i); return;
+  }
+  if (e.target.id === 'popPlay') { playFrom(cur.segments[popCtx.i].start); }
+});
+$('pop').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.id === 'popCustom') applyFix(e.target.value.trim()); });
+document.addEventListener('pointerdown', (e) => { if (!$('pop').hidden && !e.target.closest('#pop') && !e.target.closest('mark.sug')) closePop(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closePop(); closePanel(); } });
+
+// ---------------- 재생 ----------------
+const audio = $('audio');
+function setAudio(blob) {
+  if (audioUrl) URL.revokeObjectURL(audioUrl);
+  audioUrl = blob && blob.size ? URL.createObjectURL(blob) : null;
+  if (audioUrl) { audio.src = audioUrl; $('player').hidden = false; } else { audio.removeAttribute('src'); $('player').hidden = true; }
+  curBlob = audioUrl ? blob : null;
+}
+let curBlob = null;
+function playFrom(t) {
+  if (rec.on) { status('녹음이 끝난 뒤 재생할 수 있어요.'); return; }
+  if (!audioUrl) { status('이 녹음에는 음성 파일이 없어요.'); return; }
+  const go = () => { audio.currentTime = Math.max(0, t - 0.8); audio.play().catch(() => {}); };
+  // webm은 길이 정보가 없어 처음 탐색이 느릴 수 있어 metadata 이후 이동
+  if (audio.readyState >= 1) go(); else audio.addEventListener('loadedmetadata', go, { once: true });
+}
+let lastNow = -1;
+audio.addEventListener('timeupdate', () => {
+  if (!cur) return;
+  const t = audio.currentTime + 0.3;
+  let idx = -1;
+  for (let i = 0; i < cur.segments.length; i++) { if (cur.segments[i].start <= t) idx = i; else break; }
+  if (idx === lastNow) return;
+  document.querySelector('.seg.now')?.classList.remove('now');
+  const el = document.querySelector(`.seg[data-i="${idx}"]`);
+  if (el) {
+    el.classList.add('now');
+    if ($('follow').checked && !audio.paused) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+  lastNow = idx;
+});
+document.querySelectorAll('.rate').forEach((b) => b.addEventListener('click', () => {
+  audio.playbackRate = +b.dataset.r;
+  document.querySelectorAll('.rate').forEach((x) => x.classList.toggle('on', x === b));
+}));
+
+// ---------------- 내보내기 ----------------
+function transcriptText(withHeader) {
+  if (!cur) return '';
+  const head = withHeader ? `${cur.title}\n${new Date(cur.created).toLocaleString('ko-KR')} · ${fmt(cur.duration || 0)}\n\n` : '';
+  return head + cur.segments.map((s) => `[${fmt(s.start)}] ${s.text}`).join('\n');
+}
+async function saveFile(blob, name) {
+  const file = new File([blob], name, { type: blob.type });
+  if (navigator.canShare && navigator.canShare({ files: [file] }) && /iPad|iPhone|Android/i.test(navigator.userAgent)) {
+    try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+const safeName = () => (cur?.title || 'medrecord').replace(/[\\/:*?"<>|]+/g, '_');
+$('exportTxt').addEventListener('click', () => {
+  if (!cur || !cur.segments.length) return status('저장할 내용이 없어요.');
+  saveFile(new Blob([transcriptText(true)], { type: 'text/plain;charset=utf-8' }), safeName() + '.txt');
+});
+$('exportAudio').addEventListener('click', () => {
+  if (!curBlob) return status('저장할 음성이 없어요.');
+  const ext = /mp4/.test(curBlob.type) ? 'm4a' : /ogg/.test(curBlob.type) ? 'ogg' : 'webm';
+  saveFile(curBlob, safeName() + '.' + ext);
+});
+
+// Claude 교정: 프롬프트 복사 → Claude 앱에 붙여넣기 → 결과 붙여넣기
+$('claudeBtn').addEventListener('click', () => {
+  if (!cur || !cur.segments.length) return status('먼저 녹음하거나 녹음을 열어주세요.');
+  const termList = $('terms').value.split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 400).join(', ');
+  const prompt = `아래는 의대 강의를 음성인식으로 받아쓴 녹취록이야. 음성인식이 의학용어를 소리 나는 대로 잘못 적은 부분(예: 잔토크로미아 → xanthochromia, 지주 막하출혈 → 지주막하출혈)만 고쳐줘.\n규칙:\n- 내용을 요약하거나 문장을 다듬지 말고, 잘못 들린 단어만 바꿔.\n- 각 줄 앞의 [시각]은 그대로 두고, 줄 수와 순서도 그대로 유지해.\n- 영어 의학용어는 영어 철자로, 한글 의학용어는 표준 용어로.\n- 확실하지 않으면 원래대로 둬.\n- 결과는 녹취록만 출력해 (설명 없이).\n\n강의 용어 참고: ${termList || '(없음)'}\n\n녹취록:\n${transcriptText(false)}`;
+  modal('Claude로 교정하기',
+    `<p>① <b>프롬프트 복사</b> → Claude 앱 새 대화에 붙여넣기 (강의안 PDF도 같이 첨부하면 더 정확해요)<br>② Claude가 준 결과를 아래 칸에 붙여넣고 <b>적용</b></p><textarea id="fixIn" rows="10" placeholder="[00:12] 교정된 문장…"></textarea>`,
+    [['프롬프트 복사', async (btn) => {
+      try { await navigator.clipboard.writeText(prompt); btn.textContent = '복사됨 ✓'; }
+      catch { $('fixIn').value = prompt; $('fixIn').select(); btn.textContent = '칸에 넣었어요. 직접 복사하세요'; }
+    }, false], ['적용', () => applyClaude($('fixIn').value), true]]);
+});
+function applyClaude(txt) {
+  const lines = txt.split('\n').map((l) => l.match(/^\s*\[(\d+(?::\d+){1,2})\]\s?(.*)$/)).filter(Boolean);
+  if (!lines.length) { status('[시각] 형식의 줄을 찾지 못했어요.', true); return false; }
+  const toSec = (t) => t.split(':').reduce((a, b) => a * 60 + +b, 0);
+  let n = 0, j = 0;
+  for (const [, t, body] of lines) {
+    const sec = toSec(t);
+    // 같은 시각의 문장을 순서대로 찾아 교체
+    while (j < cur.segments.length && Math.floor(cur.segments[j].start) < sec) j++;
+    if (j < cur.segments.length && Math.floor(cur.segments[j].start) === sec) {
+      if (cur.segments[j].text !== body.trim()) { cur.segments[j].text = body.trim(); n++; }
+      j++;
+    }
+  }
+  saveNow(); render();
+  status(`${n}개 문장이 교정됐어요.`);
+}
+
+// ---------------- 패널 / 모달 ----------------
+const panel = $('panel');
+function closePanel() { panel.classList.remove('open'); }
+$('panelBtn').addEventListener('click', () => panel.classList.add('open'));
+$('panelClose').addEventListener('click', closePanel);
+
+function modal(title, bodyHTML, btns) {
+  $('mTitle').textContent = title;
+  $('mBody').innerHTML = bodyHTML;
+  const box = $('mBtns');
+  box.innerHTML = '';
+  const close = () => { $('modal').hidden = true; };
+  const cancel = document.createElement('button');
+  cancel.className = 'ghost'; cancel.textContent = '닫기'; cancel.onclick = close;
+  box.appendChild(cancel);
+  for (const [label, fn, primary, danger] of btns) {
+    const b = document.createElement('button');
+    b.className = primary ? 'primary' + (danger ? ' danger' : '') : 'ghost';
+    b.textContent = label;
+    b.onclick = async () => { const keep = await fn(b); if (primary && keep !== false) close(); };
+    box.appendChild(b);
+  }
+  $('modal').hidden = false;
+}
+function ask(title, msg, okLabel, fn, danger) {
+  modal(title, `<p>${esc(msg)}</p>`, [[okLabel, fn, true, danger]]);
+}
+$('modal').addEventListener('click', (e) => { if (e.target.id === 'modal') $('modal').hidden = true; });
+
+// ---------------- 시작 ----------------
+loadVocab();
+newSession();
+renderSessions().then(async () => {
+  // 지난번에 녹음 도중 꺼졌던 세션 복구 안내
+  const all = await DB.allSessions();
+  const broken = all.find((s) => !s.duration && s.segments.length);
+  if (broken) status(`정지하지 못하고 꺼진 녹음이 있어요: “${broken.title}”. 목록에서 열 수 있습니다.`, false, 10000);
+});
+if (!SR) status('이 브라우저는 실시간 받아쓰기를 지원하지 않아요. 안드로이드는 크롬, 아이패드는 사파리로 열어주세요.', true, 0);
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+}
