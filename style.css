@@ -116,3 +116,33 @@ textarea{width:100%;border:1px solid var(--line);border-radius:10px;padding:10px
   .seg{grid-template-columns:58px minmax(0,1fr);padding-right:12px}
   .tx{font-size:17px}.interim{padding-left:70px}
 }
+
+/* 슬라이드 */
+.decks{margin:-6px 0 14px}.decks li{padding-left:10px}
+.live{display:flex;align-items:center;gap:12px;padding:8px 16px;border-bottom:1px solid var(--line);background:light-dark(#f6f8f7,#0f1c1b)}
+.lthumb{flex:none;border:1px solid var(--line);border-radius:6px;padding:0;background:#fff;overflow:hidden;width:132px;display:block}
+.lthumb img{width:100%;height:auto;display:block}
+.lmeta{flex:1;display:flex;flex-direction:column;line-height:1.35}
+.lmeta small{color:var(--mute);font-size:13px}
+.lbtns{display:flex;gap:6px}.lbtns .ghost{min-width:52px;font-size:18px}
+.seg .tcol{display:flex;flex-direction:column;align-items:flex-end}
+.offtag{font-size:11px;font-weight:700;color:light-dark(#8a5a00,#f0c040);white-space:nowrap;padding-right:6px}
+.seg.off .tx{background:light-dark(#fff8e0,#2a2410);border-radius:6px;padding-inline:6px}
+.segmv{grid-column:2;display:flex;gap:6px}
+.mini{min-height:36px;min-width:40px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--paper);font-size:14px;color:var(--mute)}
+.transcript.sv{padding-top:0}
+.grp{display:grid;grid-template-columns:minmax(0,clamp(200px,32%,360px)) minmax(0,1fr);gap:4px 8px;padding:14px 12px 10px 16px;border-bottom:1px solid var(--line)}
+.gside{position:sticky;top:8px;align-self:start}
+.thumb{display:block;width:100%;padding:0;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:#fff}
+.thumb img{width:100%;height:auto;display:block}
+.thumb span{display:grid;place-items:center;aspect-ratio:4/3;font-size:28px;color:#617472}
+.gmeta{display:flex;align-items:center;justify-content:space-between;margin-top:6px;font-size:14px}
+.gmv{display:flex;gap:4px}
+.grp .seg{grid-template-columns:64px minmax(0,1fr);padding-left:0}
+.bigimg{width:100%;border:1px solid var(--line);border-radius:8px;background:#fff}
+.bighint{margin-top:8px}
+@media (max-width:600px){
+  .grp{grid-template-columns:minmax(0,1fr)}.gside{position:static;max-width:420px}
+  .lthumb{width:96px}.lmeta small{display:none}
+  .grp .seg{grid-template-columns:54px minmax(0,1fr)}
+}

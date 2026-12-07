@@ -32,16 +32,23 @@
     <div class="tools">
       <label class="toggle"><input type="checkbox" id="editMode"> 편집</label>
       <label class="toggle"><input type="checkbox" id="showSug" checked> 용어 제안</label>
+      <label class="toggle"><input type="checkbox" id="slideView"> 슬라이드별</label>
       <label class="toggle"><input type="checkbox" id="follow" checked> 따라가기</label>
       <span class="grow"></span>
       <button class="ghost" id="exportTxt">텍스트 저장</button>
       <button class="ghost" id="exportAudio">음성 저장</button>
+      <button class="ghost" id="exportSlides">정리본 저장</button>
       <button class="ghost" id="claudeBtn">Claude 교정</button>
+    </div>
+    <div id="live" class="live" hidden>
+      <button class="lthumb" id="liveThumb" aria-label="슬라이드 크게 보기"><img id="liveImg" alt=""></button>
+      <div class="lmeta"><b id="liveNo"></b><small id="liveHint"></small></div>
+      <div class="lbtns"><button class="ghost" id="livePrev" aria-label="이전 슬라이드">◀</button><button class="ghost" id="liveNext" aria-label="다음 슬라이드">▶</button></div>
     </div>
     <div id="transcript" class="transcript" aria-live="polite">
       <div class="empty" id="empty">
         <p class="big">녹음 버튼을 누르면 여기에 실시간으로 받아써집니다.</p>
-        <p>오른쪽 <b>자료</b>에 강의안·학습부 PDF를 넣으면 그 안의 용어로 오인식을 찾아 밑줄로 알려줍니다. 밑줄을 누르면 고칠 수 있고, 한 번 고친 건 다음부터 자동으로 바뀝니다.</p>
+        <p>오른쪽 <b>자료</b>에 강의 슬라이드 PDF를 넣으면 녹음 중에 지금 슬라이드를 자동으로 따라가고, 끝나면 슬라이드별로 정리됩니다. 학습부까지 넣으면 그 안의 용어로 오인식을 찾아 밑줄로 알려줍니다. 밑줄을 누르면 고칠 수 있고, 한 번 고친 건 다음부터 자동으로 바뀝니다.</p>
         <p>녹음이 끝난 뒤 문장을 누르면 그 지점부터 재생됩니다.</p>
       </div>
     </div>
@@ -50,10 +57,16 @@
 
   <aside id="panel" class="panel">
     <div class="panel-head"><b>강의자료 · 용어</b><button class="ghost close" id="panelClose" aria-label="닫기">닫기</button></div>
+    <label class="drop" id="deckDrop">
+      <input type="file" id="deckIn" accept=".pdf,application/pdf" hidden>
+      <b>① 강의 슬라이드 PDF</b>
+      <span id="deckInfo">강의 슬라이드 PDF를 고르세요 · 슬라이드별 정리 + 용어</span>
+    </label>
+    <ul id="decks" class="sessions decks"></ul>
     <label class="drop" id="drop">
       <input type="file" id="pdfIn" accept=".pdf,.txt,application/pdf,text/plain" multiple hidden>
-      <b>강의안 / 학습부 PDF 넣기</b>
-      <span id="pdfInfo">PDF나 텍스트 파일을 고르세요 (여러 개 가능)</span>
+      <b>② 학습부 · 기타 자료</b>
+      <span id="pdfInfo">용어만 뽑아요 (여러 개 가능)</span>
     </label>
     <div class="field">
       <div class="lab"><span>용어 목록 <small id="termCount"></small></span><button class="link" id="clearTerms">비우기</button></div>
@@ -90,6 +103,7 @@
 </div>
 
 <script src="fuzzy.js"></script>
+<script src="slides.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

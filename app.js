@@ -15,11 +15,17 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 const DB = (() => {
   let dbp;
   const open = () => dbp || (dbp = new Promise((res, rej) => {
-    const r = indexedDB.open('medrecord', 1);
-    r.onupgradeneeded = () => {
+    const r = indexedDB.open('medrecord', 2);
+    r.onupgradeneeded = (e) => {
       const d = r.result;
-      d.createObjectStore('sessions', { keyPath: 'id' });
-      d.createObjectStore('chunks', { keyPath: ['sid', 'i'] });
+      if (e.oldVersion < 1) {
+        d.createObjectStore('sessions', { keyPath: 'id' });
+        d.createObjectStore('chunks', { keyPath: ['sid', 'i'] });
+      }
+      if (e.oldVersion < 2) {
+        d.createObjectStore('decks', { keyPath: 'id' });
+        d.createObjectStore('thumbs', { keyPath: ['did', 'i'] });
+      }
     };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
@@ -43,6 +49,15 @@ const DB = (() => {
     },
     putChunk: (sid, i, blob) => tx('chunks', 'readwrite', (st) => st.put({ sid, i, blob })),
     chunks: (sid) => tx('chunks', 'readonly', (st) => st.getAll(IDBKeyRange.bound([sid, 0], [sid, Infinity]))),
+    putDeck: (d) => tx('decks', 'readwrite', (st) => st.put(d)),
+    getDeck: (id) => tx('decks', 'readonly', (st) => st.get(id)),
+    allDecks: () => tx('decks', 'readonly', (st) => st.getAll()),
+    delDeck: async (id) => {
+      await tx('decks', 'readwrite', (st) => st.delete(id));
+      await tx('thumbs', 'readwrite', (st) => st.delete(IDBKeyRange.bound([id, 0], [id, Infinity])));
+    },
+    putThumb: (did, i, blob) => tx('thumbs', 'readwrite', (st) => st.put({ did, i, blob })),
+    thumbs: (did) => tx('thumbs', 'readonly', (st) => st.getAll(IDBKeyRange.bound([did, 0], [did, Infinity]))),
   };
 })();
 
@@ -114,24 +129,36 @@ function loadPdfJs() {
     document.head.appendChild(s);
   }));
 }
-async function readFileText(file) {
-  if (/\.txt$/i.test(file.name) || file.type.startsWith('text/')) return file.text();
+// 쪽별 글자 (onPage: 쪽 그림을 만들 때 쓰는 콜백)
+async function readPages(file, infoEl, onPage) {
+  if (/\.txt$/i.test(file.name) || file.type.startsWith('text/')) return [await file.text()];
   const pdfjs = await loadPdfJs();
-  const doc = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
-  let out = '';
+  const doc = await pdfjs.getDocument({ data: await file.arrayBuffer(), cMapUrl: new URL('vendor/cmaps/', location.href).href, cMapPacked: true, standardFontDataUrl: new URL('vendor/standard_fonts/', location.href).href }).promise;
+  const pages = [];
   for (let p = 1; p <= doc.numPages; p++) {
-    $('pdfInfo').textContent = `${file.name} 읽는 중… ${p}/${doc.numPages}쪽`;
-    const tc = await (await doc.getPage(p)).getTextContent();
-    let line = '', lastY = null;
+    infoEl.textContent = `${file.name} 읽는 중… ${p}/${doc.numPages}쪽`;
+    const page = await doc.getPage(p);
+    const tc = await page.getTextContent();
+    let out = '', line = '', lastY = null;
     for (const it of tc.items) {
       const y = it.transform ? it.transform[5] : null;
       if (lastY != null && y != null && Math.abs(y - lastY) > 2) { out += line + '\n'; line = ''; }
       line += it.str + (it.hasEOL ? '\n' : ' ');
       lastY = y;
     }
-    out += line + '\n';
+    pages.push(out + line);
+    if (onPage) await onPage(page, p - 1);
   }
-  return out;
+  return pages;
+}
+async function readFileText(file, infoEl) { return (await readPages(file, infoEl)).join('\n'); }
+function addTermsFrom(text) {
+  const found = F.extractTerms(text, { max: 800 });
+  const have = new Set($('terms').value.split('\n').map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const add = found.filter((t) => !have.has(t.toLowerCase()));
+  $('terms').value = ($('terms').value.trim() ? $('terms').value.trim() + '\n' : '') + add.join('\n');
+  saveVocab();
+  return add.length;
 }
 $('pdfIn').addEventListener('change', async (e) => {
   const files = [...e.target.files];
@@ -141,19 +168,211 @@ $('pdfIn').addEventListener('change', async (e) => {
   drop.classList.add('busy');
   try {
     let text = '';
-    for (const f of files) text += (await readFileText(f)) + '\n';
-    const found = F.extractTerms(text, { max: 800 });
-    const have = new Set($('terms').value.split('\n').map((s) => s.trim().toLowerCase()).filter(Boolean));
-    const add = found.filter((t) => !have.has(t.toLowerCase()));
-    $('terms').value = ($('terms').value.trim() ? $('terms').value.trim() + '\n' : '') + add.join('\n');
-    saveVocab(); render();
-    $('pdfInfo').textContent = `${files.map((f) => f.name).join(', ')} → 용어 ${add.length}개 추가`;
+    for (const f of files) text += (await readFileText(f, $('pdfInfo'))) + '\n';
+    const n = addTermsFrom(text);
+    render();
+    $('pdfInfo').textContent = `${files.map((f) => f.name).join(', ')} → 용어 ${n}개 추가`;
     if (!text.trim()) status('PDF에서 글자를 못 찾았어요. 스캔본(그림) PDF는 글자 추출이 안 됩니다.', true);
   } catch (err) {
     $('pdfInfo').textContent = '읽기 실패';
     status(err.message || String(err), true);
   } finally { drop.classList.remove('busy'); }
 });
+
+// ---------------- 강의안 슬라이드 (쪽 그림 + 짝짓기) ----------------
+const MS = window.MedSlides;
+let deck = null;       // {id,name,created,texts:[쪽별 글자]}
+let deckIdx = null;    // 짝짓기 색인
+let thumbUrl = [];     // 쪽 그림 주소
+let tracker = null;    // 실시간 추정기
+
+async function loadDeck(id) {
+  const d = await DB.getDeck(id).catch(() => null);
+  if (!d) return false;
+  thumbUrl.forEach((u) => u && URL.revokeObjectURL(u));
+  thumbUrl = [];
+  for (const t of await DB.thumbs(id)) thumbUrl[t.i] = URL.createObjectURL(t.blob);
+  deck = d;
+  deckIdx = MS.buildIndex(d.texts);
+  LS.set('deckId', id);
+  $('deckInfo').textContent = `${d.name} · ${d.texts.length}장`;
+  renderDecks();
+  return true;
+}
+
+async function renderDecks() {
+  const all = (await DB.allDecks()).sort((a, b) => b.created - a.created);
+  $('decks').innerHTML = all.map((d) => `<li class="${deck && deck.id === d.id ? 'cur' : ''}"><button class="open" data-deck="${esc(d.id)}">${esc(d.name)}<small>${d.texts.length}장${deck && deck.id === d.id ? ' · 사용 중' : ''}</small></button><button class="del" data-deldeck="${esc(d.id)}" aria-label="강의안 삭제">삭제</button></li>`).join('');
+}
+$('decks').addEventListener('click', (e) => {
+  const o = e.target.closest('[data-deck]'), d = e.target.closest('[data-deldeck]');
+  if (o) loadDeck(o.dataset.deck).then(() => { deckChanged(); });
+  if (d) ask('강의안 삭제', '이 강의안(슬라이드 그림)을 지울까요? 녹음은 남지만 슬라이드별 보기는 안 됩니다.', '삭제', async () => {
+    const id = d.dataset.deldeck;
+    await DB.delDeck(id);
+    if (deck && deck.id === id) { deck = null; deckIdx = null; thumbUrl = []; LS.set('deckId', null); $('deckInfo').textContent = '강의 슬라이드 PDF를 고르세요'; showLive(null); render(); }
+    renderDecks();
+  }, true);
+});
+
+function deckChanged() {
+  if (rec.on) {
+    cur.deckId = deck.id;
+    tracker = MS.liveTracker(deckIdx, 0);
+    showLive(0);
+  } else if (cur && cur.segments.length && cur.deckId !== deck.id) {
+    ask('이 녹음에 슬라이드 연결', `지금 열린 녹음을 “${deck.name}”에 맞춰 슬라이드별로 정리할까요?`, '연결하기', () => {
+      cur.deckId = deck.id; cur.segments.forEach((s) => { delete s.pin; }); alignAll(); render(); saveNow();
+    });
+  }
+  render();
+}
+
+$('deckIn').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  const box = $('deckDrop');
+  box.classList.add('busy');
+  try {
+    const id = uid();
+    const pages = await readPages(file, $('deckInfo'), async (page, i) => {
+      const vp1 = page.getViewport({ scale: 1 });
+      const vp = page.getViewport({ scale: Math.min(2, 900 / vp1.width) });
+      const c = document.createElement('canvas');
+      c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+      await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+      const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.72));
+      if (blob) await DB.putThumb(id, i, blob);
+      c.width = c.height = 0;
+    });
+    const name = file.name.replace(/\.pdf$/i, '');
+    await DB.putDeck({ id, name, created: Date.now(), texts: pages });
+    const n = addTermsFrom(pages.join('\n'));
+    await loadDeck(id);
+    const empty = pages.filter((t) => t.replace(/\s/g, '').length < 5).length;
+    status(`${name}: 슬라이드 ${pages.length}장, 용어 ${n}개 추가.` + (empty > pages.length / 2 ? ' 글자가 거의 없는 PDF라(스캔본?) 자동 짝짓기는 어려워요.' : ''), empty > pages.length / 2);
+    deckChanged();
+  } catch (err) {
+    $('deckInfo').textContent = '읽기 실패';
+    status(err.message || String(err), true);
+  } finally { box.classList.remove('busy'); }
+});
+
+function rowFor(text) {
+  const extra = terms.length ? F.suggest(text, terms).map((x) => x.cands[0].term) : null;
+  return MS.segScores(deckIdx, text, extra);
+}
+
+function alignAll() {
+  if (!deckIdx || !cur || !cur.segments.length) return;
+  const S = cur.segments;
+  const anchors = {};
+  for (const a of cur.anchors || []) {
+    const i = S.findIndex((s) => s.start >= a.t - 0.5);
+    if (i >= 0) anchors[i] = a.page;
+  }
+  S.forEach((s, i) => { if (s.pin != null) anchors[i] = s.pin; });
+  const r = MS.align(deckIdx, S.map((s) => rowFor(s.text)), anchors);
+  S.forEach((s, i) => { s.page = r.page[i]; s.off = r.off[i]; });
+}
+
+function moveSegs(a, b, d) {
+  if (!deck) return;
+  const P = deck.texts.length;
+  for (let k = a; k <= b; k++) {
+    const s = cur.segments[k];
+    s.page = Math.max(0, Math.min(P - 1, (s.page ?? 0) + d));
+    s.pin = s.page;
+    s.off = false;
+  }
+  render(); saveNow();
+}
+
+// 실시간 슬라이드 띠
+let livePage = null;
+function showLive(p) {
+  const el = $('live');
+  if (p == null || !deck) { el.hidden = true; livePage = null; return; }
+  livePage = p;
+  el.hidden = false;
+  const img = $('liveImg');
+  if (thumbUrl[p]) { img.src = thumbUrl[p]; img.hidden = false; } else img.hidden = true;
+  $('liveNo').textContent = `슬라이드 ${p + 1} / ${deck.texts.length}`;
+  $('liveHint').textContent = rec.on ? '말하는 내용으로 자동으로 따라가요 · 틀리면 ◀ ▶' : '재생 중인 부분의 슬라이드';
+}
+function liveStep(d) {
+  if (livePage == null || !deck) return;
+  const p = Math.max(0, Math.min(deck.texts.length - 1, livePage + d));
+  if (rec.on && tracker) {
+    tracker.set(p);
+    cur.anchors = cur.anchors || [];
+    cur.anchors.push({ t: now(), page: p });
+  }
+  showLive(p);
+}
+$('livePrev').addEventListener('click', () => liveStep(-1));
+$('liveNext').addEventListener('click', () => liveStep(1));
+$('liveThumb').addEventListener('click', () => livePage != null && showBig(livePage));
+
+function updateLiveForPlayback(idx) {
+  if (rec.on) return;
+  if (!cur || !deck || cur.deckId !== deck.id || slideMode()) { showLive(null); return; }
+  if (idx == null) idx = Math.max(0, cur.segments.findIndex((s) => s.start >= audio.currentTime) - 1);
+  const s = cur.segments[idx];
+  showLive(s && s.page != null ? s.page : 0);
+}
+
+function showBig(p) {
+  const url = thumbUrl[p];
+  const segs = cur ? cur.segments.filter((s) => s.page === p) : [];
+  modal(`슬라이드 ${p + 1}`, (url ? `<img class="bigimg" src="${url}" alt="슬라이드 ${p + 1}">` : `<p>${esc(deck.texts[p] || '')}</p>`) +
+    (segs.length ? `<p class="bighint">이 슬라이드에서 한 말 ${segs.length}문장 · ${fmt(segs[0].start)}부터</p>` : ''),
+    segs.length ? [['여기부터 듣기', () => { playFrom(segs[0].start); }, true]] : []);
+}
+
+// 슬라이드 정리본(HTML) 저장: 그림 + 녹취를 한 파일로
+const blobToData = (b) => new Promise((r) => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(b); });
+$('exportSlides').addEventListener('click', async () => {
+  if (!cur || !cur.segments.length || !slideMode()) return status('강의안을 연결한 녹음에서 “슬라이드별”을 켠 뒤 저장할 수 있어요.');
+  status('정리본 만드는 중…', false, 0);
+  const th = {};
+  for (const t of await DB.thumbs(deck.id)) th[t.i] = await blobToData(t.blob);
+  let body = '', i = 0;
+  const S = cur.segments;
+  while (i < S.length) {
+    const p = S[i].page ?? 0;
+    let j = i; while (j + 1 < S.length && (S[j + 1].page ?? 0) === p) j++;
+    body += `<section><div class="s"><img src="${th[p] || ''}" alt=""><b>슬라이드 ${p + 1}</b></div><div class="t">` +
+      S.slice(i, j + 1).map((s) => `<p class="${s.off ? 'off' : ''}"><span>${fmt(s.start)}</span>${s.off ? '<em>슬라이드 밖</em> ' : ''}${esc(s.text)}</p>`).join('') + '</div></section>';
+    i = j + 1;
+  }
+  const html = `<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(cur.title)}</title><style>
+body{margin:0;font:16px/1.65 system-ui,-apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;color:#14201f;background:#fff}
+h1{font-size:24px;margin:24px 20px 4px}.meta{color:#617472;margin:0 20px 16px}
+section{display:grid;grid-template-columns:minmax(0,42%) minmax(0,1fr);gap:20px;padding:18px 20px;border-top:1px solid #dfe5e3;break-inside:avoid}
+.s img{width:100%;border:1px solid #dfe5e3;border-radius:6px}.s b{display:block;color:#617472;font-size:14px;margin-top:4px}
+.t p{margin:0 0 6px}.t span{color:#617472;font-size:13px;margin-right:8px;font-variant-numeric:tabular-nums}
+.off{background:#fff6d6;border-radius:4px;padding:2px 4px}em{font-style:normal;font-size:12px;color:#8a5a00;font-weight:700}
+@media(max-width:700px){section{grid-template-columns:1fr}}</style></head><body>
+<h1>${esc(cur.title)}</h1><p class="meta">${new Date(cur.created).toLocaleString('ko-KR')} · ${fmt(cur.duration || 0)} · ${esc(deck.name)}</p>${body}</body></html>`;
+  status('');
+  saveFile(new Blob([html], { type: 'text/html;charset=utf-8' }), safeName() + ' 슬라이드정리.html');
+});
+
+function slideSummaryPrompt() {
+  const S = cur.segments;
+  let parts = '', last = -1;
+  for (const s of S) {
+    if (s.page !== last) {
+      last = s.page;
+      const st = (deck.texts[s.page] || '').replace(/\s+/g, ' ').trim().slice(0, 600);
+      parts += `\n\n### 슬라이드 ${s.page + 1}\n[슬라이드 글자] ${st || '(글자 없음)'}\n[녹취]\n`;
+    }
+    parts += `[${fmt(s.start)}] ${s.off ? '(슬라이드 밖) ' : ''}${s.text}\n`;
+  }
+  return `아래는 의대 강의 녹취를 슬라이드별로 나눈 거야. 녹취는 음성인식이라 의학용어 오인식이 있을 수 있으니 슬라이드 글자를 참고해서 바로잡아 읽어줘.\n슬라이드마다 다음 형식으로 정리해줘:\n- **슬라이드 N**\n  - 슬라이드 핵심 (한두 줄)\n  - 교수님이 덧붙인 설명 (슬라이드에 없는 내용 위주, 숫자·기준·예외 빠짐없이)\n  - 강조/시험 언급 ("중요", "시험", "꼭" 같은 말을 한 부분, 시각 표시)\n"(슬라이드 밖)" 표시된 말 중 의학 내용이 있으면 가장 가까운 슬라이드에 넣고, 잡담은 빼.${parts}`;
+}
 
 // ---------------- 녹음 + 실시간 받아쓰기 ----------------
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -193,6 +412,10 @@ async function startRec() {
   };
   rec.mr.onstop = finishRec;
   rec.t0 = performance.now();
+  cur.deckId = deck ? deck.id : null;
+  cur.anchors = [];
+  tracker = deckIdx ? MS.liveTracker(deckIdx, 0) : null;
+  showLive(tracker ? 0 : null);
   rec.mr.start(5000);
   rec.on = true;
   setRecUI(true);
@@ -263,7 +486,13 @@ function startSR() {
 
 function addSegment(start, end, raw) {
   const text = F.applyDict(raw, dict);
-  cur.segments.push({ start, end, text });
+  const seg = { start, end, text };
+  if (tracker) {
+    const moved = tracker.push(rowFor(text));
+    seg.page = tracker.page;
+    if (moved || $('slideView').checked) { showLive(tracker.page); if ($('slideView').checked) { cur.segments.push(seg); render(); scrollEnd(); saveSoon(); return; } }
+  }
+  cur.segments.push(seg);
   appendSegEl(cur.segments.length - 1);
   saveSoon();
 }
@@ -288,10 +517,13 @@ async function finishRec() {
   try { rec.wake && rec.wake.release(); } catch {}
   rec.wake = null; rec.pend = {}; rec.srDead = false;
   setRecUI(false);
+  tracker = null;
+  if (deckIdx && deck && cur.deckId === deck.id) { alignAll(); render(); }
+  updateLiveForPlayback(0);
   await DB.putSession(cur);
   setAudio(new Blob(rec.chunks, { type: cur.mime }));
   renderSessions();
-  status(`저장됨 · ${fmt(cur.duration)} · 문장 ${cur.segments.length}개. 문장을 누르면 그 지점부터 재생됩니다.`);
+  status(`저장됨 · ${fmt(cur.duration)} · 문장 ${cur.segments.length}개. 문장을 누르면 그 지점부터 재생됩니다.` + (cur.deckId ? ' 위의 “슬라이드별”을 켜면 슬라이드마다 정리돼요.' : ''));
 }
 
 function setRecUI(on) {
@@ -363,6 +595,8 @@ async function openSession(id) {
   cur = s;
   $('title').value = s.title;
   $('clock').textContent = fmt(s.duration || 0);
+  if (s.deckId && (!deck || deck.id !== s.deckId)) await loadDeck(s.deckId);
+  showLive(s.deckId && deck && deck.id === s.deckId ? (s.segments[0]?.page ?? 0) : null);
   render();
   const ch = await DB.chunks(id);
   setAudio(ch.length ? new Blob(ch.sort((a, b) => a.i - b.i).map((c) => c.blob), { type: s.mime || 'audio/webm' }) : null);
@@ -414,8 +648,17 @@ function segHTML(i) {
   });
   html += esc(s.text.slice(p));
   const edit = $('editMode').checked;
-  return `<div class="seg" data-i="${i}"><button class="ts" tabindex="-1">${fmt(s.start)}</button><p class="tx"${edit ? ' contenteditable="true"' : ''}>${html}</p></div>`;
+  const sv = slideMode();
+  const off = sv && s.off ? '<span class="offtag">슬라이드 밖</span>' : '';
+  const mv = sv && edit ? `<span class="segmv"><button class="mini" data-segmv="-1">↑ 앞 장</button><button class="mini" data-segmv="1">↓ 다음 장</button></span>` : '';
+  return `<div class="seg${sv && s.off ? ' off' : ''}" data-i="${i}"><div class="tcol"><button class="ts" tabindex="-1">${fmt(s.start)}</button>${off}</div><p class="tx"${edit ? ' contenteditable="true"' : ''}>${html}</p>${mv}</div>`;
 }
+function grpHead(p, i0, i1) {
+  const url = thumbUrl[p];
+  return `<div class="gside"><button class="thumb" data-big="${p}" aria-label="슬라이드 ${p + 1} 크게 보기">${url ? `<img src="${url}" alt="">` : `<span>${p + 1}</span>`}</button>` +
+    `<div class="gmeta"><b>슬라이드 ${p + 1}</b><span class="gmv"><button class="mini" data-gmv="-1" data-a="${i0}" data-b="${i1}" aria-label="앞 슬라이드로">◀</button><button class="mini" data-gmv="1" data-a="${i0}" data-b="${i1}" aria-label="다음 슬라이드로">▶</button></span></div></div>`;
+}
+function slideMode() { return $('slideView').checked && !!deck && !!cur && cur.deckId === deck.id; }
 function render() {
   sugCache.clear();
   const t = $('transcript');
@@ -424,10 +667,25 @@ function render() {
     t.appendChild(emptyEl);
     return;
   }
-  t.innerHTML = cur.segments.map((_, i) => segHTML(i)).join('');
+  t.classList.toggle('sv', slideMode());
+  if (!slideMode()) { t.innerHTML = cur.segments.map((_, i) => segHTML(i)).join(''); return; }
+  let html = '', i = 0;
+  const S = cur.segments;
+  while (i < S.length) {
+    const p = S[i].page ?? 0;
+    let j = i;
+    while (j + 1 < S.length && (S[j + 1].page ?? 0) === p) j++;
+    let segs = '';
+    for (let k = i; k <= j; k++) segs += segHTML(k);
+    html += `<section class="grp" data-p="${p}">${grpHead(p, i, j)}<div class="gsegs">${segs}</div></section>`;
+    i = j + 1;
+  }
+  t.innerHTML = html;
 }
+function scrollEnd() { const t = $('transcript'); if ($('follow').checked) t.scrollTop = t.scrollHeight; }
 const emptyEl = $('empty');
 function appendSegEl(i) {
+  if (slideMode()) { render(); scrollEnd(); return; }
   const t = $('transcript');
   if (emptyEl.parentNode) emptyEl.remove();
   const atBottom = t.scrollHeight - t.scrollTop - t.clientHeight < 120;
@@ -440,14 +698,28 @@ function rerenderSeg(i) {
 }
 
 ['showSug', 'editMode'].forEach((id) => $(id).addEventListener('change', render));
+$('slideView').addEventListener('change', () => {
+  LS.set('slideView', $('slideView').checked);
+  if ($('slideView').checked && cur && cur.segments.length && !cur.deckId && deck) {
+    ask('이 녹음에 슬라이드 연결', `이 녹음은 강의안 없이 녹음됐어요. 지금 불러온 “${deck.name}”에 맞춰 정리할까요?`, '연결하기', () => { cur.deckId = deck.id; alignAll(); render(); saveNow(); showLive(null); });
+  }
+  render();
+  updateLiveForPlayback();
+});
 
 // 문장 누르기 → 재생, 밑줄 누르기 → 교정
 $('transcript').addEventListener('click', (e) => {
+  const big = e.target.closest('[data-big]');
+  if (big) { showBig(+big.dataset.big); return; }
+  const gm = e.target.closest('[data-gmv]');
+  if (gm) { moveSegs(+gm.dataset.a, +gm.dataset.b, +gm.dataset.gmv); return; }
   const seg = e.target.closest('.seg');
   if (!seg) return;
   const i = +seg.dataset.i;
   const m = e.target.closest('mark.sug');
   if (m && !$('editMode').checked) { openPop(m, i, +m.dataset.k); return; }
+  const sm = e.target.closest('[data-segmv]');
+  if (sm) { moveSegs(i, i, +sm.dataset.segmv); return; }
   if ($('editMode').checked && !e.target.closest('.ts')) return;
   playFrom(cur.segments[i].start);
 });
@@ -535,6 +807,7 @@ audio.addEventListener('timeupdate', () => {
   if (idx === lastNow) return;
   document.querySelector('.seg.now')?.classList.remove('now');
   const el = document.querySelector(`.seg[data-i="${idx}"]`);
+  updateLiveForPlayback(idx);
   if (el) {
     el.classList.add('now');
     if ($('follow').checked && !audio.paused) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -550,6 +823,14 @@ document.querySelectorAll('.rate').forEach((b) => b.addEventListener('click', ()
 function transcriptText(withHeader) {
   if (!cur) return '';
   const head = withHeader ? `${cur.title}\n${new Date(cur.created).toLocaleString('ko-KR')} · ${fmt(cur.duration || 0)}\n\n` : '';
+  if (cur.deckId && cur.segments.some((s) => s.page != null) && withHeader) {
+    let out = head, last = -1;
+    for (const s of cur.segments) {
+      if (s.page !== last) { out += `\n## 슬라이드 ${(s.page ?? 0) + 1}\n`; last = s.page; }
+      out += `[${fmt(s.start)}] ${s.off ? '(슬라이드 밖) ' : ''}${s.text}\n`;
+    }
+    return out;
+  }
   return head + cur.segments.map((s) => `[${fmt(s.start)}] ${s.text}`).join('\n');
 }
 async function saveFile(blob, name) {
@@ -579,11 +860,15 @@ $('claudeBtn').addEventListener('click', () => {
   const termList = $('terms').value.split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 400).join(', ');
   const prompt = `아래는 의대 강의를 음성인식으로 받아쓴 녹취록이야. 음성인식이 의학용어를 소리 나는 대로 잘못 적은 부분(예: 잔토크로미아 → xanthochromia, 지주 막하출혈 → 지주막하출혈)만 고쳐줘.\n규칙:\n- 내용을 요약하거나 문장을 다듬지 말고, 잘못 들린 단어만 바꿔.\n- 각 줄 앞의 [시각]은 그대로 두고, 줄 수와 순서도 그대로 유지해.\n- 영어 의학용어는 영어 철자로, 한글 의학용어는 표준 용어로.\n- 확실하지 않으면 원래대로 둬.\n- 결과는 녹취록만 출력해 (설명 없이).\n\n강의 용어 참고: ${termList || '(없음)'}\n\n녹취록:\n${transcriptText(false)}`;
   modal('Claude로 교정하기',
-    `<p>① <b>프롬프트 복사</b> → Claude 앱 새 대화에 붙여넣기 (강의안 PDF도 같이 첨부하면 더 정확해요)<br>② Claude가 준 결과를 아래 칸에 붙여넣고 <b>적용</b></p><textarea id="fixIn" rows="10" placeholder="[00:12] 교정된 문장…"></textarea>`,
+    `<p>① <b>프롬프트 복사</b> → Claude 앱 새 대화에 붙여넣기 (강의안 PDF도 같이 첨부하면 더 정확해요)<br>② Claude가 준 결과를 아래 칸에 붙여넣고 <b>적용</b>${slideMode() ? '<br>슬라이드별 요약은 복사해서 Claude에 붙여넣으면 끝 (여기 붙여넣을 필요 없음)' : ''}</p><textarea id="fixIn" rows="10" placeholder="[00:12] 교정된 문장…"></textarea>`,
     [['프롬프트 복사', async (btn) => {
       try { await navigator.clipboard.writeText(prompt); btn.textContent = '복사됨 ✓'; }
       catch { $('fixIn').value = prompt; $('fixIn').select(); btn.textContent = '칸에 넣었어요. 직접 복사하세요'; }
-    }, false], ['적용', () => applyClaude($('fixIn').value), true]]);
+    }, false], ...(slideMode() ? [['슬라이드별 요약 프롬프트 복사', async (btn) => {
+      const sp = slideSummaryPrompt();
+      try { await navigator.clipboard.writeText(sp); btn.textContent = '복사됨 ✓ (Claude에 붙여넣기)'; }
+      catch { $('fixIn').value = sp; $('fixIn').select(); btn.textContent = '칸에 넣었어요. 직접 복사하세요'; }
+    }, false]] : []), ['적용', () => applyClaude($('fixIn').value), true]]);
 });
 function applyClaude(txt) {
   const lines = txt.split('\n').map((l) => l.match(/^\s*\[(\d+(?::\d+){1,2})\]\s?(.*)$/)).filter(Boolean);
@@ -634,7 +919,11 @@ $('modal').addEventListener('click', (e) => { if (e.target.id === 'modal') $('mo
 
 // ---------------- 시작 ----------------
 loadVocab();
+$('slideView').checked = LS.get('slideView', true);
 newSession();
+const lastDeck = LS.get('deckId', null);
+if (lastDeck) loadDeck(lastDeck).then(() => render());
+renderDecks();
 renderSessions().then(async () => {
   // 지난번에 녹음 도중 꺼졌던 세션 복구 안내
   const all = await DB.allSessions();
