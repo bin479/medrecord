@@ -408,7 +408,7 @@ async function startRec() {
   rec.chunkI = 0; rec.chunks = []; rec.mr = null;
   if (rec.stream) {
     const mime = pickMime();
-    rec.mr = new MediaRecorder(rec.stream, mime ? { mimeType: mime, audioBitsPerSecond: 48000 } : undefined);
+    rec.mr = new MediaRecorder(rec.stream, mime ? { mimeType: mime, audioBitsPerSecond: 32000 } : undefined);
     cur.mime = rec.mr.mimeType || mime || 'audio/webm';
     rec.mr.ondataavailable = (e) => {
       if (!e.data || !e.data.size) return;
@@ -430,11 +430,11 @@ async function startRec() {
   try { rec.wake = await navigator.wakeLock?.request('screen'); } catch {}
   await DB.putSession(cur);
   renderSessions();
-  diag.tried = new Set(); diag.results = 0; diag.errs = {}; diag.ev = ''; diag.warned = false; diag.heard = 0; diag.lastAct = performance.now(); diag.lastErr = ''; diag.netHandled = false; rec.srDead = false;
+  diag.tried = new Set(); diag.results = 0; diag.errs = {}; diag.ev = ''; diag.warned = false; diag.heard = 0; diag.lastAct = performance.now(); diag.lastErr = ''; diag.netHandled = false; diag.noticed = false; rec.srDead = false;
   diag.mode = LS.get('srMode', 'plain');
   showDiag();
-  startSR();
-  setTimeout(srWatchdog, 2000);
+  if ($('liveSR').checked) { startSR(); setTimeout(srWatchdog, 2000); }
+  else { diag.ev = '꺼짐 (녹음만)'; showDiag(); }
   tick();
 }
 
@@ -462,8 +462,8 @@ function showDiag() {
   const errs = Object.entries(diag.errs).map(([k, v]) => `${k}×${v}`).join(' ');
   $('diag').textContent = rec.on ? `받아쓰기: ${diag.ev || '준비'} · 결과 ${diag.results}${errs ? ' · 오류 ' + errs : ''} · 방식 ${MODE_NAME[diag.mode]} · ${browserName()}` : '';
 }
-function statusAction(msg, label, fn) {
-  status(msg, true, 0);
+function statusAction(msg, label, fn, err = true) {
+  status(msg, err, 0);
   const b = document.createElement('button');
   b.className = 'primary'; b.textContent = label; b.style.marginLeft = '10px';
   b.onclick = fn;
@@ -508,7 +508,14 @@ async function onNetworkFail() {
       });
     }
   }
-  statusAction(netHelp(), '원인 확인 테스트', () => { stopRec(); setTimeout(srTest, 600); });
+  srNotice();
+}
+// 실시간 미리보기가 불안정할 때: 녹음은 정상이니 겁주지 않고 한 번만 알린다
+function srNotice() {
+  if (diag.noticed) return;
+  diag.noticed = true;
+  if (LS.get('groqKey', '')) status('실시간 미리보기가 끊기고 있어요. 녹음은 정상이니 끝나고 “정밀 받아쓰기”를 누르면 됩니다.', false, 8000);
+  else statusAction('실시간 미리보기가 끊기고 있어요. 녹음은 정상이에요. 끝나고 정밀 받아쓰기(Whisper)를 쓰려면 자료 패널에서 Groq 키를 넣어주세요.', '설정 열기', () => { status(''); openPanel('groqKey'); }, false);
 }
 function netHelp() {
   const b = browserName();
@@ -522,7 +529,7 @@ function srWatchdog() {
   if (diag.heard > 0 && t - diag.lastAct > 10000 && t - diag.heard < 3000 && !diag.lastErr) {
     const next = nextMode();
     if (next) switchMode(next, '받아쓰기가 반응이 없어 다른 방식으로 다시 연결합니다…');
-    else if (!diag.warned) { diag.warned = true; status(srHelp(), true, 0); }
+    else if (!diag.warned) { diag.warned = true; srNotice(); }
   }
   setTimeout(srWatchdog, 2000);
 }
@@ -719,7 +726,7 @@ async function finishRec() {
   await DB.putSession(cur);
   setAudio(rec.chunks.length ? new Blob(rec.chunks, { type: cur.mime }) : null);
   renderSessions();
-  status(`저장됨 · ${fmt(cur.duration)} · 문장 ${cur.segments.length}개. ` + (rec.chunks.length ? '문장을 누르면 그 지점부터 재생됩니다.' : '(받아쓰기 우선 모드라 음성은 없어요)') + (cur.deckId ? ' 위의 “슬라이드별”을 켜면 슬라이드마다 정리돼요.' : ''));
+  status(`저장됨 · ${fmt(cur.duration)} · 문장 ${cur.segments.length}개. ` + (rec.chunks.length ? (LS.get('groqKey', '') ? '“정밀 받아쓰기”를 누르면 Whisper로 다시 정확하게 받아써요.' : '문장을 누르면 그 지점부터 재생됩니다.') : '(받아쓰기 우선 모드라 음성은 없어요)') + (cur.deckId ? ' 위의 “슬라이드별”을 켜면 슬라이드마다 정리돼요.' : ''));
 }
 
 function setRecUI(on) {
@@ -1085,10 +1092,143 @@ function applyClaude(txt) {
   status(`${n}개 문장이 교정됐어요.`);
 }
 
+
+// ---------------- 정밀 받아쓰기 (Groq · Whisper large-v3) ----------------
+// 녹음 파일을 Groq에 보내 Whisper로 다시 받아쓴다. 강의 용어를 prompt로 넘겨 철자를 맞춘다.
+const GROQ_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
+const MAX_UPLOAD = 24 * 1024 * 1024;
+$('groqKey').value = LS.get('groqKey', '');
+$('groqKey').addEventListener('change', () => { LS.set('groqKey', $('groqKey').value.trim()); });
+$('liveSR').checked = LS.get('liveSR', true);
+$('liveSR').addEventListener('change', () => LS.set('liveSR', $('liveSR').checked));
+
+function whisperPrompt() {
+  // 슬라이드에서 뽑힌 영어 용어·약어 우선, 한글 용어 조금 (Whisper prompt는 약 224토큰까지)
+  const list = $('terms').value.split('\n').map((x) => x.trim()).filter(Boolean);
+  const en = list.filter((t) => /[A-Za-z]/.test(t)), ko = list.filter((t) => /[가-힣]/.test(t));
+  let out = `${(cur && cur.title) || '의대 강의'}. 의학 강의 녹취. `;
+  for (const t of [...en.slice(0, 60), ...ko.slice(0, 15)]) {
+    if ((out + t).length > 420) break;
+    out += t + ', ';
+  }
+  return out.replace(/, $/, '.');
+}
+
+function encodeWav(f32, rate) {
+  const buf = new ArrayBuffer(44 + f32.length * 2), v = new DataView(buf);
+  const w = (o, str) => { for (let i = 0; i < str.length; i++) v.setUint8(o + i, str.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + f32.length * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, 'data'); v.setUint32(40, f32.length * 2, true);
+  for (let i = 0; i < f32.length; i++) { const x = Math.max(-1, Math.min(1, f32[i])); v.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true); }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+// 큰 파일은 16kHz로 풀어서 10분씩 잘라 보낸다
+async function audioParts(blob) {
+  const ext = /mp4/.test(blob.type) ? 'm4a' : /ogg/.test(blob.type) ? 'ogg' : 'webm';
+  if (blob.size <= MAX_UPLOAD) return [{ blob, offset: 0, name: 'lecture.' + ext }];
+  status('녹음이 길어서 나눠 보내려고 준비 중… (잠시 걸려요)', false, 0);
+  const ctx = new OfflineAudioContext(1, 16000, 16000);
+  const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+  const data = buf.getChannelData(0), rate = buf.sampleRate, step = rate * 600;
+  const parts = [];
+  for (let i = 0; i < data.length; i += step) parts.push({ blob: encodeWav(data.subarray(i, Math.min(data.length, i + step)), rate), offset: i / rate, name: `part${parts.length + 1}.wav` });
+  return parts;
+}
+
+// Whisper가 조용한 구간에서 지어내는 말 걸러내기
+const HALLU = /^(감사합니다\.?|시청해\s?주셔서 감사합니다\.?|구독과 좋아요.*|MBC 뉴스.*|자막.*제공.*|다음 영상에서 만나요\.?|\.+)$/;
+function cleanSegs(segs) {
+  const out = [];
+  for (const g of segs) {
+    const text = (g.text || '').trim();
+    if (!text) continue;
+    if (g.no_speech_prob > 0.6 && g.avg_logprob < -1) continue;
+    if (g.compression_ratio > 2.6) continue;
+    if (HALLU.test(text) && (g.no_speech_prob > 0.2 || g.end - g.start < 3)) continue;
+    const last = out[out.length - 1];
+    if (last && last.text === text) { last.end = g.end; continue; }
+    out.push({ start: g.start, end: g.end, text });
+  }
+  return out;
+}
+
+async function groqOnce(part, key, prompt) {
+  const fd = new FormData();
+  fd.append('file', part.blob, part.name);
+  fd.append('model', 'whisper-large-v3');
+  fd.append('language', 'ko');
+  fd.append('response_format', 'verbose_json');
+  fd.append('temperature', '0');
+  fd.append('prompt', prompt);
+  let res;
+  try { res = await fetch(GROQ_URL, { method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: fd }); }
+  catch { throw new Error('Groq 서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.'); }
+  if (res.ok) return res.json();
+  let msg = '';
+  try { msg = (await res.json()).error?.message || ''; } catch {}
+  if (res.status === 401) throw new Error('Groq 키가 맞지 않아요. 자료 패널에서 키를 다시 넣어주세요.');
+  if (res.status === 413) throw new Error('파일이 너무 커요. (' + msg + ')');
+  if (res.status === 429) { const e = new Error('Groq 무료 한도에 걸렸어요. ' + (res.headers.get('retry-after') ? `${res.headers.get('retry-after')}초 뒤` : '조금 뒤') + ' 다시 눌러주세요. (' + msg + ')'); e.retry = +res.headers.get('retry-after') || 0; throw e; }
+  throw new Error(`Groq 오류 ${res.status}: ${msg}`);
+}
+
+let whisperBusy = false;
+async function whisperRun() {
+  if (whisperBusy) return;
+  if (rec.on) return status('녹음이 끝난 뒤 할 수 있어요.');
+  if (!cur || !curBlob) return status('음성이 있는 녹음을 먼저 열어주세요. (받아쓰기 우선 모드로 녹음한 건 음성이 없어요)');
+  const key = LS.get('groqKey', '');
+  if (!key) { status('Groq 키를 먼저 넣어주세요 (무료).', true); openPanel('groqKey'); return; }
+  whisperBusy = true;
+  $('whisperBtn').disabled = true;
+  const t0 = performance.now();
+  const timer = setInterval(() => { $('whisperBtn').textContent = `받아쓰는 중 ${Math.round((performance.now() - t0) / 1000)}초`; }, 1000);
+  try {
+    const parts = await audioParts(curBlob);
+    const prompt = whisperPrompt();
+    let segs = [];
+    for (let i = 0; i < parts.length; i++) {
+      status(`정밀 받아쓰기 중… ${parts.length > 1 ? `(${i + 1}/${parts.length}) ` : ''}녹음 ${fmt(cur.duration || audio.duration || 0)} 분량은 보통 1분 안쪽이에요.`, false, 0);
+      let r;
+      try { r = await groqOnce(parts[i], key, prompt); }
+      catch (e) { if (e.retry && e.retry <= 30) { await new Promise((ok) => setTimeout(ok, e.retry * 1000)); r = await groqOnce(parts[i], key, prompt); } else throw e; }
+      segs = segs.concat((r.segments || []).map((g) => ({ ...g, start: g.start + parts[i].offset, end: g.end + parts[i].offset })));
+    }
+    const clean = cleanSegs(segs);
+    if (!clean.length) throw new Error('받아쓴 내용이 없어요. 녹음에 소리가 들어갔는지 확인해 주세요.');
+    if (!cur.liveSegments) cur.liveSegments = cur.segments;
+    cur.segments = clean.map((g) => ({ start: g.start, end: g.end, text: F.applyDict(g.text, dict) }));
+    cur.whisper = true;
+    if (deck && cur.deckId === deck.id) alignAll();
+    render(); saveNow(); renderSessions();
+    statusAction(`정밀 받아쓰기 완료 · 문장 ${cur.segments.length}개 (${Math.round((performance.now() - t0) / 1000)}초)`, '실시간 결과로 되돌리기', () => {
+      if (!cur.liveSegments) return;
+      cur.segments = cur.liveSegments; delete cur.liveSegments; cur.whisper = false;
+      if (deck && cur.deckId === deck.id) alignAll();
+      render(); saveNow(); status('실시간 결과로 되돌렸어요.');
+    }, false);
+  } catch (e) {
+    status(e.message || String(e), true, 0);
+  } finally {
+    clearInterval(timer);
+    whisperBusy = false;
+    $('whisperBtn').disabled = false;
+    $('whisperBtn').textContent = '정밀 받아쓰기';
+  }
+}
+$('whisperBtn').addEventListener('click', whisperRun);
+
 // ---------------- 패널 / 모달 ----------------
 const panel = $('panel');
 function closePanel() { panel.classList.remove('open'); }
-$('panelBtn').addEventListener('click', () => panel.classList.add('open'));
+function openPanel(focusId) {
+  panel.classList.add('open');
+  if (focusId) setTimeout(() => { const el = $(focusId); el.scrollIntoView({ block: 'center' }); el.focus(); }, 250);
+}
+$('panelBtn').addEventListener('click', () => openPanel());
 $('panelClose').addEventListener('click', closePanel);
 
 function modal(title, bodyHTML, btns) {

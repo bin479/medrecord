@@ -31,6 +31,7 @@
 <main class="layout">
   <section class="paper">
     <div class="tools">
+      <button class="primary" id="whisperBtn">정밀 받아쓰기</button>
       <label class="toggle"><input type="checkbox" id="editMode"> 편집</label>
       <label class="toggle"><input type="checkbox" id="showSug" checked> 용어 제안</label>
       <label class="toggle"><input type="checkbox" id="slideView"> 슬라이드별</label>
@@ -48,7 +49,7 @@
     </div>
     <div id="transcript" class="transcript" aria-live="polite">
       <div class="empty" id="empty">
-        <p class="big">녹음 버튼을 누르면 여기에 실시간으로 받아써집니다.</p>
+        <p class="big">녹음 버튼을 누르면 녹음이 시작되고, 여기에 실시간 미리보기가 나옵니다. 끝나면 <b>정밀 받아쓰기</b>로 정확하게 다시 받아써요.</p>
         <p>오른쪽 <b>자료</b>에 강의 슬라이드 PDF를 넣으면 녹음 중에 지금 슬라이드를 자동으로 따라가고, 끝나면 슬라이드별로 정리됩니다. 학습부까지 넣으면 그 안의 용어로 오인식을 찾아 밑줄로 알려줍니다. 밑줄을 누르면 고칠 수 있고, 한 번 고친 건 다음부터 자동으로 바뀝니다.</p>
         <p>녹음이 끝난 뒤 문장을 누르면 그 지점부터 재생됩니다.</p>
       </div>
@@ -77,8 +78,14 @@
       <div class="lab"><span>자동 교정 사전 <small id="dictCount"></small></span><button class="link" id="clearDict">비우기</button></div>
       <textarea id="dict" rows="5" placeholder="들린 말 => 바꿀 말&#10;잔토크로미아 => xanthochromia"></textarea>
     </div>
+    <div class="field wbox">
+      <div class="lab"><span>정밀 받아쓰기 (Whisper · 무료)</span></div>
+      <input type="password" id="groqKey" placeholder="Groq API 키 (gsk_…)" autocomplete="off" spellcheck="false">
+      <p class="note">① <a href="https://console.groq.com/keys" target="_blank" rel="noopener">console.groq.com/keys</a>에서 구글 계정으로 가입 → 키 만들기 → 위에 붙여넣기 (무료 등급: 하루 약 8시간 분량, 정책은 바뀔 수 있음)<br>② 녹음이 끝나면 위의 <b>정밀 받아쓰기</b>. 녹음 파일이 Groq 서버로 전송돼요. 키는 이 태블릿에만 저장됩니다.</p>
+      <label class="toggle block"><input type="checkbox" id="liveSR" checked> 녹음 중 실시간 미리보기 (끊길 수 있음)</label>
+    </div>
     <div class="field srbox">
-      <div class="lab"><span>받아쓰기 문제 해결</span></div>
+      <div class="lab"><span>실시간 미리보기 문제 해결</span></div>
       <button class="ghost" id="srTestBtn">받아쓰기 테스트 (12초)</button>
       <label class="toggle block"><input type="checkbox" id="srOnly"> 받아쓰기 우선 (음성 저장 안 함 · 마이크 충돌 시)</label>
     </div>
