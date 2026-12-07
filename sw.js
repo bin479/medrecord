@@ -1,5 +1,5 @@
 // 오프라인에서도 앱 화면이 열리도록 캐시 (녹음 데이터는 IndexedDB에 따로 저장)
-const V = 'medrecord-v3';
+const V = 'medrecord-v4';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'fuzzy.js', 'slides.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'vendor/pdf.min.js', 'vendor/pdf.worker.min.js'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(V).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => {
